@@ -205,7 +205,9 @@ class DapModel(handles: VariableHandles, linesStartAt1: Boolean, columnsStartAt1
     val v = menuContext.map(new MenuContextVariable(_)).getOrElse(new Variable())
     v.setName(name)
     v.setValue(if (n.origin.isDefined && !removed) userAddedMarker + value else value)
-    n.origin.foreach(c => v.setType(s"${if (removed) "removed" else "added"} by: $c"))
+    n.origin.map(c => s"${if (removed) "removed" else "added"} by: $c")
+      .orElse(n.dependencySource.map(s => s"from: $s"))
+      .foreach(v.setType)
     n.expString.foreach(v.setEvaluateName)
     val hasChildren = n.children.nonEmpty || n.childCount > 0
     v.setVariablesReference(if (hasChildren) handles.create(VariableContainer.Children(n, removed)) else 0)
