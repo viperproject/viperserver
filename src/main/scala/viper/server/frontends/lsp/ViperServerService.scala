@@ -247,7 +247,7 @@ class ViperServerService(config: ViperConfig)(override implicit val executor: Ve
     */
   private def debugArgs(baseArgs: List[String], member: Option[String], withCounterexample: Boolean): List[String] = {
     val ownFlags = Set("--enableDebugging", "--disableCaching", "--parallelizeBranches")
-    val cleaned = List("--select", "--counterexample", "--exhaleMode", "--numberOfParallelVerifiers", "--timeout")
+    val cleaned = List("--select", "--counterexample", "--exhaleMode", "--numberOfParallelVerifiers", "--timeout", "--dependencyAnalysis")
       .foldLeft(baseArgs.filterNot(ownFlags.contains))(withoutOption)
     // Counterexamples need the prover to keep its models, and are far more informative with the more complete
     // exhale mode, which keeps the permissions of the heap around.
@@ -256,7 +256,28 @@ class ViperServerService(config: ViperConfig)(override implicit val executor: Ve
     List("--enableDebugging", "--disableCaching", "--numberOfParallelVerifiers", "1") ++
       counterexampleArgs ++
       member.map(m => List("--select", m)).getOrElse(Nil) ++
+      dependencyAnalysisArgs(cleaned) ++
       cleaned
+  }
+
+  /**
+    * The dependency analysis' flags for a debug run, so that an assumption or heap chunk the user pauses on can
+    * show which statement it came from (`Decider.chunkOrigins`/`DebugExp.dependencySource`); empty if the user's
+    * own arguments already pick an incompatible prover, assertion mode or custom prover arguments, since the
+    * analysis requires Z3, the PushPop assertion mode and `proof=true unsat-core=true` specifically (never both
+    * the user's own `--proverArgs` and ours), and must not silently override what the user configured.
+    */
+  private def dependencyAnalysisArgs(baseArgs: List[String]): List[String] = {
+    def optionValue(name: String): Option[String] = {
+      val idx = baseArgs.indexOf(name)
+      if (idx >= 0 && idx + 1 < baseArgs.size) Some(baseArgs(idx + 1)) else None
+    }
+    val proverOk = optionValue("--prover").forall(_.equalsIgnoreCase("Z3"))
+    val assertionModeOk = optionValue("--assertionMode").forall(_.equalsIgnoreCase("pp"))
+    val noCustomProverArgs = !baseArgs.contains("--proverArgs")
+    if (proverOk && assertionModeOk && noCustomProverArgs)
+      List("--dependencyAnalysis", "computeGraphOnly", "--proverArgs", "proof=true unsat-core=true")
+    else Nil
   }
 
   /** Drops every occurrence of the given option together with its value. */

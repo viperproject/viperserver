@@ -603,7 +603,10 @@ class DebugAdapterSpec extends AnyWordSpec {
         def scope(name: String): Seq[Variable] = scopeVariables(adapter, thread, name)
         assert(lineOf(adapter, thread) == 15)
         assert(!scopes(adapter, thread).exists(_.getName == "Removed in debugger"))
-        assert((scope("Assumptions") ++ scope("Heap") ++ scope("Store")).forall(v => v.getType == null && !v.getValue.startsWith(marker)),
+        // Not a type at all: the dependency analysis, when enabled, legitimately gives program items a
+        // "from: ..." type before the user does anything (see DebugExp.dependencySource).
+        def isUserChangeType(v: Variable): Boolean = Option(v.getType).exists(t => t.startsWith("added by") || t.startsWith("removed by"))
+        assert((scope("Assumptions") ++ scope("Heap") ++ scope("Store")).forall(v => !isUserChangeType(v) && !v.getValue.startsWith(marker)),
           "nothing was changed yet")
 
         evaluate(adapter, ":unfold cell(x)")
@@ -626,7 +629,7 @@ class DebugAdapterSpec extends AnyWordSpec {
 
         evaluate(adapter, ":reset")
         assert(!scopes(adapter, thread).exists(_.getName == "Removed in debugger"))
-        assert((scope("Assumptions") ++ scope("Heap")).forall(_.getType == null), "a reset discards all changes")
+        assert((scope("Assumptions") ++ scope("Heap")).forall(v => !isUserChangeType(v)), "a reset discards all user changes")
       }
 
     "assume and assert assertions with permissions" in
