@@ -173,6 +173,10 @@ class DapModel(handles: VariableHandles, linesStartAt1: Boolean, columnsStartAt1
   /** Precedes the value of a node the user added with a debugger command, see [[sil.DebugNode.origin]]. */
   val userAddedMarker = "✎ "
 
+  /** Precedes the value of an assumption that was in the UNSAT core of the most recent successful `:prove`, i.e.
+    * that Z3 actually needed; see [[sil.DebugNode.usedInProof]]. */
+  val usedInProofMarker = "✓ "
+
   /**
     * `removed` if `n` is no longer part of the obligation, so that nothing can be done with it. What the user added or
     * removed is marked, and its `type`, which VS Code shows on hover, names the command that did it.
@@ -204,7 +208,9 @@ class DapModel(handles: VariableHandles, linesStartAt1: Boolean, columnsStartAt1
       else None
     val v = menuContext.map(new MenuContextVariable(_)).getOrElse(new Variable())
     v.setName(name)
-    v.setValue(if (n.origin.isDefined && !removed) userAddedMarker + value else value)
+    val addedMarker = if (n.origin.isDefined && !removed) userAddedMarker else ""
+    val provenMarker = if (n.usedInProof) usedInProofMarker else ""
+    v.setValue(addedMarker + provenMarker + value)
     n.origin.map(c => s"${if (removed) "removed" else "added"} by: $c")
       .orElse(n.dependencySource.map(s => s"from: $s"))
       .foreach(v.setType)

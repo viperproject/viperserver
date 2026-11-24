@@ -1,0 +1,6 @@
+method test(a: Int, b: Int)
+  requires a > 5
+  requires b > 100
+  ensures a > 0
+{
+}

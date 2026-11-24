@@ -33,6 +33,7 @@ class DebugAdapterSpec extends AnyWordSpec {
   private val debug_fold_file = "src/test/resources/viper/debug_fold.vpr"
   private val debug_spec_file = "src/test/resources/viper/debug_spec.vpr"
   private val debug_forall_file = "src/test/resources/viper/debug_forall.vpr"
+  private val debug_used_in_proof_file = "src/test/resources/viper/debug_used_in_proof.vpr"
   private val debug_exists_file = "src/test/resources/viper/debug_exists.vpr"
   private val timeoutSeconds = 300L
 
@@ -212,6 +213,9 @@ class DebugAdapterSpec extends AnyWordSpec {
 
   /** Precedes the value of what the user added in the debugger. */
   private val userAddedMarker = "✎ "
+
+  /** Precedes the value of an assumption that was in the UNSAT core of the most recent successful :prove. */
+  private val usedInProofMarker = "✓ "
 
   /** The variables of the scope with the given name, if there is one. */
   private def scopeVariables(adapter: IDebugProtocolServer, threadId: Int, name: String): Seq[Variable] =
@@ -529,6 +533,19 @@ class DebugAdapterSpec extends AnyWordSpec {
         evaluate(adapter, s":remove $forall")
         assert(!assumptions(adapter, thread).exists(_.getValue.contains("instance of")))
         assert(evaluate(adapter, ":prove").getResult.contains("FAIL"))
+      }
+
+    "mark the assumption a successful :prove actually used, and none it did not" in
+      withDebugSession(breakpointLines = Seq(4), file = debug_used_in_proof_file) { (adapter, _, _, stopped) =>
+        val thread = stopped.getThreadId
+        val xAssumption = assumptionId(adapter, thread)(_.contains("> 5"))
+        val yAssumption = assumptionId(adapter, thread)(_.contains("> 100"))
+        // a > 5 alone proves a > 0; b > 100 is unrelated and not needed.
+        assert(evaluate(adapter, ":prove").getResult.contains("PASS"))
+        assert(assumptions(adapter, thread).exists(v => v.getName == s"[$xAssumption]" && v.getValue.startsWith(usedInProofMarker)),
+          describe(assumptions(adapter, thread)))
+        assert(assumptions(adapter, thread).exists(v => v.getName == s"[$yAssumption]" && !v.getValue.startsWith(usedInProofMarker)),
+          describe(assumptions(adapter, thread)))
       }
 
     "instantiate a quantifier variable by variable, and one under the condition of an implication" in
