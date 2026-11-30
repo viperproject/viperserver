@@ -11,10 +11,8 @@ import scala.collection.mutable.HashMap
 import viper.silver.ast.utility.lsp._
 import viper.silver.ast.LineColumnPosition
 import java.nio.file.Paths
-import akka.actor.ActorSystem
 import scala.collection.mutable.HashSet
-import scala.concurrent.duration.Duration
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.{CompletableFuture, TimeUnit}
 import scala.concurrent.ExecutionContext
 
 trait QuantifierCodeLens extends ProjectAware {
@@ -68,7 +66,6 @@ trait QuantifierCodeLens extends ProjectAware {
     }
   }
 
-  private val system = ActorSystem("codeLensRefresher")
   private def doRefresh(): Unit = {
     Locker.synchronized {
       changed.foreach(uri => getInProject(uri).codeLensContainer.onUpdate())
@@ -87,7 +84,9 @@ trait QuantifierCodeLens extends ProjectAware {
       if (delta > refreshRate) {
         doRefresh()
       } else {
-        system.scheduler.scheduleOnce(Duration(refreshRate - delta, TimeUnit.MILLISECONDS))(doRefresh())
+        // the JDK keeps the time on a thread of its own and hands the refresh to `ec` when it is over
+        CompletableFuture.delayedExecutor(refreshRate - delta, TimeUnit.MILLISECONDS, (r: Runnable) => ec.execute(r))
+          .execute(() => doRefresh())
       }
     }
   }

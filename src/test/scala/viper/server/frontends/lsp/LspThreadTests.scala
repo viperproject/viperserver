@@ -93,8 +93,7 @@ class LspThreadTests extends BlackBoxSuite {
 
     "files are opened and closed" should {
 
-      "not keep threads for the files that were closed" in wantedButNotYet {
-        // today every file leaves the threads of two actor systems behind, which it used as timers
+      "not keep threads for the files that were closed" in {
         val files = 20
         // the server's own pools have their threads after these
         (1 to 5).foreach(i => openAndClose(s"warm-up-$i"))

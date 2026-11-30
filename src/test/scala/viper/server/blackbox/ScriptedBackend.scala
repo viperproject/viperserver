@@ -13,7 +13,7 @@ import ch.qos.logback.classic.Logger
 import org.rogach.scallop.ScallopOption
 import viper.silver.ast.Program
 import viper.silver.frontend.{SilFrontend, SilFrontendConfig}
-import viper.silver.reporter.{ConfigurationConfirmation, Reporter}
+import viper.silver.reporter.{ConfigurationConfirmation, QuantifierInstantiationsMessage, Reporter}
 import viper.silver.verifier.{Dependency, Success, VerificationResult, Verifier}
 
 import scala.jdk.CollectionConverters._
@@ -28,6 +28,8 @@ import scala.jdk.CollectionConverters._
   *  1. it reports the text of `--scriptText`
   *  1. it reports `--scriptMessages` messages of `--scriptMessageSize` characters each
   *  1. it sleeps for `--scriptRunMs` milliseconds
+  *  1. it reports three times, 100 ms apart, how often the quantifier `--scriptQuantifier` has
+  *     been instantiated so far, as a prover does during a verification
   *  1. it waits until the file `--scriptWaitFor` exists, reporting a message every
   *     `--scriptReportEveryMs` milliseconds, if that option is given
   *  1. it writes `<name> finished` to the journal and returns "verified"
@@ -37,7 +39,8 @@ import scala.jdk.CollectionConverters._
   * first takes that many milliseconds to do so, like a backend that needs a moment to stop.
   *
   * The journal is a file that a test reads; all runs of a server may share one. Every message
-  * this backend reports is a `configuration_confirmation` whose text starts with `scripted: `.
+  * this backend reports, apart from those about a quantifier, is a `configuration_confirmation`
+  * whose text starts with `scripted: `.
   */
 class ScriptedBackend(override val reporter: Reporter, override implicit val logger: Logger) extends SilFrontend {
 
@@ -66,6 +69,7 @@ object ScriptedBackend {
     val scriptMessages: ScallopOption[Int] = opt[Int]("scriptMessages", default = Some(0), noshort = true)
     val scriptMessageSize: ScallopOption[Int] = opt[Int]("scriptMessageSize", default = Some(0), noshort = true)
     val scriptRunMs: ScallopOption[Int] = opt[Int]("scriptRunMs", default = Some(0), noshort = true)
+    val scriptQuantifier: ScallopOption[String] = opt[String]("scriptQuantifier", noshort = true)
     val scriptWaitFor: ScallopOption[String] = opt[String]("scriptWaitFor", noshort = true)
     val scriptReportEveryMs: ScallopOption[Int] = opt[Int]("scriptReportEveryMs", default = Some(0), noshort = true)
     val scriptStopMs: ScallopOption[Int] = opt[Int]("scriptStopMs", default = Some(0), noshort = true)
@@ -123,6 +127,12 @@ object ScriptedBackend {
         val padding = "x" * config.scriptMessageSize()
         (0 until config.scriptMessages()).foreach(i => say(s"message $i $padding".trim))
         if (config.scriptRunMs() > 0) Thread.sleep(config.scriptRunMs().toLong)
+        config.scriptQuantifier.toOption.foreach { quantifier =>
+          (1 to 3).foreach { instantiations =>
+            reporter report QuantifierInstantiationsMessage(quantifier, instantiations, 1, 1)
+            Thread.sleep(100)
+          }
+        }
         config.scriptWaitFor.toOption.foreach { file =>
           say("waiting")
           val deadline = System.currentTimeMillis() + maxWaitMs
