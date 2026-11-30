@@ -328,56 +328,6 @@ class LspBlackBoxTests extends BlackBoxSuite {
       }
     }
 
-    "a stopped verification does not end" should {
-
-      "tell the IDE after five seconds" in {
-        // the stop is answered at once and with success, so it cannot say this
-        val file = project("does not end", verifying)
-        val journal = newFile("journal")
-        open(ide, file)
-        val from = ide.mark
-        verifyScripted(ide, file, "N", journal, newFile("never"), "--scriptStopMs 7000")
-        eventually("the backend runs")(journalOf(journal) == Seq("N started"))
-        ide.stop(file) shouldBe Some(true)
-        ide.stoppedVerify(file)
-        val stoppedAt = System.currentTimeMillis()
-        def hints: Seq[String] = ide.events(from).collect { case o: Other if o.method == "Hint" => o.params }
-        Thread.sleep(3000)
-        hints shouldBe empty
-        eventually("the hint", 4000)(hints.exists(h => h.contains("does not end.vpr") && h.contains("has not ended")))
-        withClue(s"the hint came ${System.currentTimeMillis() - stoppedAt} ms after the stop. ") { hints.size shouldBe 1 }
-        eventually("the backend has ended", 5000)(journalOf(journal).size == 2)
-        ide.awaitQuiet()
-        ide.events(from).collect { case s: StateChange if s.isResult => s } shouldBe empty
-      }
-    }
-
-    "a stopped parse does not end" should {
-
-      "tell the IDE after five seconds, and verify the file again when the parse has ended" in {
-        // a `Verify` waits for the stopped parse of its file, however long that takes
-        val text = "// sleep 8000\n" + verifying
-        val file = project("parse does not end", text)
-        open(ide, file)
-        var from = ide.mark
-        ide.verify(file, customArgs = slowParse)
-        parseStarted(ide, from)
-        Thread.sleep(500)
-        ide.stop(file) shouldBe Some(true)
-        ide.stoppedVerify(file)
-        from = ide.mark
-        ide.verify(file, text = Some(verifying))
-        def hints: Seq[String] = ide.events(from).collect { case o: Other if o.method == "Hint" => o.params }
-        Thread.sleep(3000)
-        hints shouldBe empty
-        eventually("the hint", 4000)(hints.exists(h => h.contains("The parse of parse does not end.vpr") && h.contains("has not ended")))
-        answersOf(ide, file, from) shouldBe empty
-        verdictOf(ide, file, from) shouldBe "Success"
-        ide.awaitQuiet()
-        hints.size shouldBe 1
-      }
-    }
-
     "a verification reports how often quantifiers were instantiated" should {
 
       "ask the IDE to fetch the code lenses again at once, and for the reports that follow a second later" in {
@@ -464,6 +414,34 @@ class LspBlackBoxTests extends BlackBoxSuite {
         ide.verify(file, customArgs = slowParse, text = Some(verifying))
         verdictOf(ide, file, from) shouldBe "Success"
         ide.awaitQuiet()
+        shownDiagnostics(ide, file) shouldBe empty
+      }
+
+      "verify a corrected text five seconds after a stop, although the stopped parse has not ended" in {
+        // the wait for a stopped parse is limited: the parser takes no notice of a stop
+        val file = project("long parse", "// sleep 12000\nmethod m() {\n  var x: Int := true\n}\n")
+        open(ide, file)
+        var from = ide.mark
+        ide.verify(file, customArgs = slowParse)
+        parseStarted(ide, from)
+        val parseEnds = System.currentTimeMillis() + 12000
+        Thread.sleep(500)
+        ide.stop(file) shouldBe Some(true)
+        ide.stoppedVerify(file)
+        val stopped = System.currentTimeMillis()
+
+        from = ide.mark
+        ide.verify(file, text = Some(verifying))
+        verdictOf(ide, file, from) shouldBe "Success"
+        val answered = System.currentTimeMillis()
+        withClue(s"the answer came ${answered - stopped} ms after the stop. ") {
+          (answered - stopped) should be >= 4500L
+          answered should be < parseEnds
+        }
+        // nothing of the stopped parse arrives when it ends
+        Thread.sleep(math.max(0, parseEnds - System.currentTimeMillis()) + 500)
+        ide.awaitQuiet()
+        answersOf(ide, file, from) shouldBe Seq("Success")
         shownDiagnostics(ide, file) shouldBe empty
       }
 

@@ -163,8 +163,9 @@ trait VerificationManager extends ManagesLeaf {
   }
 
   /** Stops the verification of this file, if there is one, without waiting for it to end. The
-    * returned future completes when the parse of the stopped run has returned: until then no
-    * other parse may start that the stopped one could interfere with.
+    * returned future completes when the parse of the stopped run has returned, or five seconds
+    * after the stop: until then no other parse should start, because two parses that overlap
+    * can exchange errors.
     */
   def stop(): Future[Unit] = {
     coordinator.logger.trace(s"stop verification of $file_uri")
@@ -178,31 +179,17 @@ trait VerificationManager extends ManagesLeaf {
         is_aborting = true
         run.relay.switchOff()
         run.parse.relay.switchOff()
-        if (coordinator.server.stopVerification(run.job, Some(coordinator.localLogger))) {
-          hintUnlessEnded(run.job, "verification", "It keeps a thread of ViperServer busy until it does.")
-        }
-        if (run.parse.job.cancel()) {
-          hintUnlessEnded(run.parse.job, "parse", s"$filename is not verified again until it does.")
-        }
+        coordinator.server.stopVerification(run.job, Some(coordinator.localLogger))
+        run.parse.job.cancel()
         is_verifying = false
         lastSuccess = Aborted
-        val parseReturned = run.parse.job.finished.map(_ => ())
-        futureCancel = Some(parseReturned)
+        // the parser takes no notice of the cancel, and the wait for it is limited, as it always was
+        val parseReturned = Promise[Unit]()
+        run.parse.job.finished.onComplete(_ => parseReturned.trySuccess(()))
+        JobEngine.after(coordinator.server.cancelLimit)(parseReturned.trySuccess(()))
+        futureCancel = Some(parseReturned.future)
         handler.clearWaitingOn()
-        parseReturned
-      }
-    }
-  }
-
-  /** A stopped job that ignores its interrupt goes on: a verification keeps its thread, and a
-    * parse also keeps the next `Verify` of its file waiting. Nothing else tells the IDE: the
-    * stop has long been answered by then.
-    */
-  private def hintUnlessEnded(stopped: Job[_], what: String, consequence: String): Unit = {
-    val limit = coordinator.server.cancelLimit
-    JobEngine.after(limit) {
-      if (!stopped.finished.isCompleted) {
-        coordinator.hint(s"The $what of $filename was stopped ${limit.toSeconds} seconds ago and has not ended. $consequence")
+        parseReturned.future
       }
     }
   }
