@@ -137,10 +137,10 @@ class ClientCoordinator(val server: ViperServerService)(implicit executor: Verif
     getFileManager(uri).stopRunningVerification()
   }
 
-  /** Stops all running verifications.
+  /** Stops all running verifications, without waiting for them to end.
     *
-    * Returns a CF that is successfully completed if all running verifications were stopped
-    * successfully. Otherwise, a failed CF is returned
+    * The returned future completes when the parses of the stopped verifications have returned
+    * (see `VerificationManager.stop`).
     * */
   def stopAllRunningVerifications(): Future[Unit] = {
     val tasks = _files.values().asScala.map(fm =>

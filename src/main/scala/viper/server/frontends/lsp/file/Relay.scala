@@ -6,7 +6,9 @@
 
 package viper.server.frontends.lsp.file
 
-import akka.actor.{Actor, PoisonPill, Props, Status}
+import java.util.concurrent.CountDownLatch
+
+import viper.server.core.{JobListener, JobOutcome}
 import viper.server.frontends.lsp
 import viper.server.frontends.lsp.VerificationState._
 import viper.server.frontends.lsp.VerificationSuccess._
@@ -16,8 +18,10 @@ import viper.silver.verifier.{AbortedExceptionally, AbstractError, ErrorMessage}
 import viper.server.frontends.lsp.file.ProgressCoordinator
 import viper.silver.parser._
 
+import scala.concurrent.{Future, Promise}
+
 trait MessageHandler extends ProjectManager with VerificationManager with QuantifierCodeLens with QuantifierInlayHints with SignatureHelp {
-  override def props(backendClassName: Option[String]): Props = RelayActor.props(this, backendClassName)
+  override def relay(backendClassName: Option[String]): Relay = new Relay(this, backendClassName)
 
   var progress: ProgressCoordinator = null
 
@@ -37,7 +41,10 @@ trait MessageHandler extends ProjectManager with VerificationManager with Quanti
     }
   }
 
-  def completionHandler(code: Int): Unit = {
+  /** Tells the IDE how a verification has ended. `code` is 0, or -1 for a verification that
+    * failed for the reason `error`.
+    */
+  def completionHandler(code: Int, error: String = ""): Unit = {
     try {
       coordinator.logger.debug(s"completionHandler is called with code $code")
 
@@ -57,7 +64,7 @@ trait MessageHandler extends ProjectManager with VerificationManager with Quanti
         // notify client about outcome of verification
         params = lsp.StateChangeParams(Ready.id, success = success.id, manuallyTriggered = mt,
           filename = filename, time = timeMs.toDouble / 1000, verificationCompleted = 1, uri = file_uri,
-          error = "")
+          error = error)
         coordinator.sendStateChangeNotification(params, Some(this))
 
         if (code != 0 && code != 1 && code != 899) {
@@ -84,14 +91,32 @@ trait MessageHandler extends ProjectManager with VerificationManager with Quanti
   }
 }
 
-object RelayActor {
-  def props(task: MessageHandler, backendClassName: Option[String]): Props = Props(new RelayActor(task, backendClassName))
-
-  case class GetReportedErrors()
-}
-
-class RelayActor(task: MessageHandler, backendClassName: Option[String]) extends Actor {
+/** Receives what one job reports and passes it on to the IDE: the job of a parse if
+  * `backendClassName` is None, and of a verification with that backend otherwise.
+  */
+class Relay(task: MessageHandler, backendClassName: Option[String]) extends JobListener[Any] {
   val coordinator = task.coordinator
+
+  /** A parse starts when it is submitted, and its file is reset after that. The relay of a
+    * parse therefore handles nothing before `open()`. A verification is held back by its
+    * program instead (see `VerificationManager.bookVerification`).
+    */
+  private val opened = new CountDownLatch(if (backendClassName.isEmpty) 1 else 0)
+  def open(): Unit = opened.countDown()
+
+  /** set when the run of this relay is stopped, and never cleared: from then on the relay drops
+    * everything, also when the file has started its next run meanwhile */
+  @volatile private var off = false
+  def switchOff(): Unit = off = true
+  private def dropping: Boolean = off || task.is_aborting
+
+  private val errorsHandledPromise = Promise[Unit]()
+  /** Completes when the relay has handled the message with which a parse reports its errors, and
+    * at the latest with the end of the job. From then on the verdict for a parse without a
+    * program can be worked out. A parse reports its errors before its parse tree, so this does
+    * not wait until the parse tree is stored.
+    */
+  def errorsHandled: Future[Unit] = errorsHandledPromise.future
 
   /**
     * errors together with the offending node's position (only for errors that have an offending node (i.e. implement
@@ -112,8 +137,37 @@ class RelayActor(task: MessageHandler, backendClassName: Option[String]) extends
     case _ => reportedErrors.contains((err, None))
   }
 
-  override def receive: PartialFunction[Any, Unit] = {
-    case m if task.is_aborting =>
+  override def onMessage(msg: Message): Unit = {
+    opened.await()
+    try receive(msg) finally msg match {
+      case _: AstConstructionFailureMessage | _: ExceptionReport => errorsHandledPromise.trySuccess(())
+      case _ =>
+    }
+  }
+
+  override def onDone(outcome: JobOutcome[Any]): Unit = {
+    opened.await()
+    try {
+      if (dropping) {
+        coordinator.logger.debug(s"[receive@${task.filename}/${backendClassName.isDefined}] ignoring the end of the job because we are aborting: $outcome")
+      } else outcome match {
+        case JobOutcome.Completed(_) =>
+          coordinator.logger.debug(s"[receive@${task.filename}/${backendClassName.isDefined}] the job has completed")
+          if (backendClassName.isDefined) task.completionHandler(0)
+        case JobOutcome.Cancelled =>
+          // whoever cancelled the job tells the IDE
+          coordinator.logger.debug(s"[receive@${task.filename}/${backendClassName.isDefined}] the job was cancelled")
+        case JobOutcome.Failed(cause) =>
+          coordinator.logger.info(s"[receive@${task.filename}/${backendClassName.isDefined}] the job has failed with cause $cause")
+          if (backendClassName.isDefined) task.completionHandler(-1, Option(cause.getMessage).getOrElse(cause.toString)) // no success
+      }
+    } finally {
+      errorsHandledPromise.trySuccess(())
+    }
+  }
+
+  private def receive(msg: Message): Unit = msg match {
+    case m if dropping =>
       coordinator.logger.debug(s"[receive@${task.filename}/${backendClassName.isDefined}] ignoring message because we are aborting: $m")
 
     case PProgramReport(typeckSuccess, pProgram) =>
@@ -177,7 +231,7 @@ class RelayActor(task: MessageHandler, backendClassName: Option[String]) extends
       coordinator.logger.debug(s"[receive@${task.filename}/${backendClassName.isDefined}] OverallSuccessMessage")
       task.state = VerificationReporting
       task.timeMs = verificationTime
-      // the completion handler is not yet invoked (but as part of Status.Success)
+      // the completion handler is not yet invoked (but in `onDone`)
     case OverallFailureMessage(_, verificationTime, failure) =>
       coordinator.logger.debug(s"[receive@${task.filename}/${backendClassName.isDefined}] OverallFailureMessage")
       task.state = VerificationReporting
@@ -198,7 +252,7 @@ class RelayActor(task: MessageHandler, backendClassName: Option[String]) extends
     case WarningsDuringVerification(warnings) =>
       markErrorsAsReported(warnings)
       task.processErrors(backendClassName, warnings)
-    // the completion handler is not yet invoked (but as part of Status.Success)
+    // the completion handler is not yet invoked (but in `onDone`)
     case QuantifierChosenTriggersMessage(qexp, triggers, oldTriggers) =>
       coordinator.logger.trace(s"[receive@${task.filename}/${backendClassName.isDefined}] QuantifierChosenTriggersMessage")
       task.handleQuantifierChosenTriggers(qexp, triggers, oldTriggers)
@@ -208,16 +262,5 @@ class RelayActor(task: MessageHandler, backendClassName: Option[String]) extends
     case m: Message =>
       coordinator.logger.debug(s"[receive@${task.filename}/${backendClassName.isDefined}] Message")
       coordinator.client.map{_.notifyUnhandledViperServerMessage(lsp.UnhandledViperServerMessageTypeParams(m.name, m.toString, lsp.LogLevel.Info.id))}
-    case Status.Success =>
-      coordinator.logger.debug(s"[receive@${task.filename}/${backendClassName.isDefined}] Status.Success")
-      // Success is sent when the stream is completed
-      if (backendClassName.isDefined) task.completionHandler(0)
-      self ! PoisonPill
-    case Status.Failure(cause) =>
-      coordinator.logger.info(s"[receive@${task.filename}/${backendClassName.isDefined}] Streaming messages has failed in RelayActor with cause $cause")
-      if (backendClassName.isDefined) task.completionHandler(-1) // no success
-      self ! PoisonPill
-    case RelayActor.GetReportedErrors() => sender() ! reportedErrors.toSeq.map(_._1)
-    case e: Throwable => coordinator.logger.debug(s"[receive@${task.filename}/${backendClassName.isDefined}] RelayActor received throwable: $e")
   }
 }

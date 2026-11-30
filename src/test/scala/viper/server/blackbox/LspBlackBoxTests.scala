@@ -12,8 +12,8 @@ import java.nio.file.{Files, Path}
   * process of its own, started the way the Viper IDE starts it, and [[LspClient]] plays the IDE:
   * it opens, edits and closes files, asks for verifications, and keeps what the server sends.
   *
-  * Most tests pin behaviour the server has today. A test marked `wantedButNotYet` describes
-  * behaviour that is wanted and that the server does not have yet.
+  * Most tests pin behaviour the server has today. A test marked `wantedButNotRun` describes
+  * behaviour that is wanted and that the server has in some runs and not in others.
   *
   * The tests of today's behaviour do what an IDE does, and they keep away from a few sequences
   * whose outcome today depends on timing: they let a parse end before they edit the file again
@@ -101,6 +101,14 @@ class LspBlackBoxTests extends BlackBoxSuite {
       case d: Diagnostics if d.uri == uriOf(file) && d.messages.exists(_.contains(text)) => d.messages.find(_.contains(text)).get
     }
 
+  /** checks that a diagnostic of `file` with `text` was published before the answer to its `Verify` */
+  private def diagnosticBeforeAnswer(client: LspClient, file: Path, from: Int, text: String): Unit = {
+    val beforeAnswer = client.events(from).takeWhile { case s: StateChange => !(s.isResult && s.uri.contains(uriOf(file))); case _ => true }
+    withClue(s"before the answer came:\n${beforeAnswer.map("  " + _).mkString("\n")}\n") {
+      beforeAnswer.exists { case d: Diagnostics => d.uri == uriOf(file) && d.messages.exists(_.contains(text)); case _ => false } shouldBe true
+    }
+  }
+
   /** the verdicts of all answers that `file` has got since `from` */
   private def answersOf(client: LspClient, file: Path, from: Int): Seq[String] =
     client.events(from).collect { case s: StateChange if s.isResult && s.uri.contains(uriOf(file)) => s.success }
@@ -164,9 +172,8 @@ class LspBlackBoxTests extends BlackBoxSuite {
         open(ide, file)
         val from = ide.mark
         ide.verify(file)
-        // the verdict and the diagnostic, in either order
         verdictOf(ide, file, from) shouldBe "TypecheckingFailed"
-        diagnosticOf(ide, file, from, "incompatible type")
+        diagnosticBeforeAnswer(ide, file, from, "incompatible type")
       }
 
       "answer a file with a consistency error with a failure, and publish the error" in {
@@ -177,7 +184,7 @@ class LspBlackBoxTests extends BlackBoxSuite {
         ide.verify(file)
         // today's verdict for a file that has not been parsed before; it is not a type error's
         verdictOf(ide, file, from) shouldBe "VerificationFailed"
-        diagnosticOf(ide, file, from, "Consistency error")
+        diagnosticBeforeAnswer(ide, file, from, "Consistency error")
       }
 
       "verify a file with an import, report an error typed into the imported file for that file, and verify again once it is taken out" in {
@@ -230,13 +237,32 @@ class LspBlackBoxTests extends BlackBoxSuite {
         val text = "function f(x: Int): Int { x + 1 }\n\nmethod m(a: Int) returns (b: Int)\n{\n  b := f(a)\n}\n"
         val file = project("symbols", text)
         open(ide, file)
-        ide.symbolNames(file) shouldBe Seq("f", "x", "m", "a", "b")
+        // Opening a file does not parse it; the first request does, and its answer can overtake
+        // the storing of the parse result (see the test below). So the test asks until it is stored.
+        eventually("the symbols of the opened file")(ide.symbolNames(file) == Seq("f", "x", "m", "a", "b"))
         // the use of `f` in the body of `m`:
         ide.definitionsAt(file, line = 4, character = 7) shouldBe Seq((uriOf(file), 0))
 
         edit(ide, file, "// one line more\n" + text.replace("function f(", "function g(").replace("f(a)", "g(a)"))
         ide.symbolNames(file) shouldBe Seq("g", "x", "m", "a", "b")
         ide.definitionsAt(file, line = 5, character = 7) shouldBe Seq((uriOf(file), 1))
+      }
+
+      "answer a request that follows an open or an edit at once from the parse that this starts" in wantedButNotRun {
+        // Today the request waits until the parser has returned, and not until the parse result is
+        // stored. With a file of this size, 11 to 13 of 15 answers were empty (old and new frontend).
+        def methods(name: String): String =
+          (1 to 300).map(i => s"method $name$i(x: Int) returns (y: Int)\n  ensures y == x\n{\n  y := x\n}\n").mkString
+        val file = project("asked at once", methods("a"))
+        ide.open(file, methods("a"))
+        ide.symbolNames(file).count(_.startsWith("a")) shouldBe 300
+        ide.awaitQuiet()
+
+        ide.edit(file, methods("b"))
+        val names = ide.symbolNames(file)
+        names.count(_.startsWith("b")) shouldBe 300
+        names.count(_.startsWith("a")) shouldBe 0
+        ide.awaitQuiet()
       }
 
       "publish a syntax error that is typed into it, and take it back when the error is corrected, without `Verify`" in {
@@ -332,9 +358,9 @@ class LspBlackBoxTests extends BlackBoxSuite {
 
     "a verification has been stopped or replaced" should {
 
-      "answer the `Verify` that replaces a running verification of the same file, and only that one" in wantedButNotYet {
-        // today the end of the replaced verification is taken for an end of the new one: the IDE
-        // gets a second answer, and it can be `Success` for a file that does not verify
+      "answer the `Verify` that replaces a running verification of the same file, and only that one" in {
+        // the end of the replaced verification must not be taken for an end of the new one: the IDE
+        // would get a second answer, and it could be `Success` for a file that does not verify
         val file = project("replaced", failing)
         val journal = newFile("journal")
         open(ide2, file)
@@ -351,8 +377,8 @@ class LspBlackBoxTests extends BlackBoxSuite {
         shown.head should include("Postcondition of m might not hold")
       }
 
-      "answer a `Verify` that follows a `StopVerification` at once with its own verdict only" in wantedButNotYet {
-        // today what the stopped verification still sends is taken for the new one's
+      "answer a `Verify` that follows a `StopVerification` at once with its own verdict only" in {
+        // what the stopped verification still sends must not be taken for the new one's
         val file = project("verified again", verifying)
         val journal = newFile("journal")
         open(ide2, file)
@@ -429,27 +455,32 @@ class LspBlackBoxTests extends BlackBoxSuite {
         ide.events(from).collect { case s: StateChange if s.isResult && s.uri.contains(uriOf(first)) => s } shouldBe empty
       }
 
-      "answer a `StopVerification` within a second" in wantedButNotYet {
-        // today the stop is answered when the parser has returned
+      "answer a `StopVerification` within a second, and not verify the file" in {
+        // the stop does not wait for the parser, and no backend is created when the parser has returned
         val file = project("stopped while parsed", "// sleep 4000\n" + verifying)
+        val journal = newFile("journal")
+        val release = Files.createFile(newFile("release"))
         open(ide2, file)
         val from = ide2.mark
-        ide2.verify(file, customArgs = slowParse)
+        verifyScripted(ide2, file, "W", journal, release, s"--plugin ${SleepingPlugin.className}")
         parseStarted(ide2, from)
         Thread.sleep(500)
         try {
           ide2.stop(file, timeoutMs = 1000) shouldBe Some(true)
+          ide2.stoppedVerify(file)
         } finally {
-          Thread.sleep(4000)
+          Thread.sleep(4000) // the parse has ended by now
           ide2.awaitQuiet()
         }
+        journalOf(journal) shouldBe empty
+        ide2.events(from).collect { case s: StateChange if s.isResult => s } shouldBe empty
       }
     }
 
     "a `Verify` cannot be carried out" should {
 
-      "answer it when the parser throws" in wantedButNotYet {
-        // today: two diagnostics and no answer; the IDE waits for its timeout
+      "answer it when the parser throws" in {
+        // without an answer the IDE would wait for its timeout
         val file = project("parser throws", verifying)
         open(ide2, file)
         val from = ide2.mark
@@ -465,8 +496,7 @@ class LspBlackBoxTests extends BlackBoxSuite {
         ide2.verifiesAndAnswers(uriOf(file)) shouldBe ((1, 1))
       }
 
-      "say that the verification was not started when the file is no longer on disk, and leave its diagnostics" in wantedButNotYet {
-        // today: the notice that the parse starts, and then nothing
+      "say that the verification was not started when the file is no longer on disk, and leave its diagnostics" in {
         val file = project("gone from disk", "method m() {\n  var x: Int := true\n}\n")
         open(ide2, file)
         var from = ide2.mark
@@ -484,8 +514,8 @@ class LspBlackBoxTests extends BlackBoxSuite {
         shownDiagnostics(ide2, file).exists(_.contains("incompatible type")) shouldBe true
       }
 
-      "carry out a later `Verify` of a file whose verification was refused because the server was busy" in wantedButNotYet {
-        // today every later `Verify` of that file is refused as well, until the file is edited
+      "carry out a later `Verify` of a file whose verification was refused because the server was busy" in {
+        // the refused verification leaves a parse on record, which the later `Verify` uses
         val server = startServer("one-job", "--serverMode", "LSP", "--maximumActiveJobs", "1")
         val busy = connect(server)
         val other = connect(server)
@@ -518,8 +548,8 @@ class LspBlackBoxTests extends BlackBoxSuite {
 
     "it has default options" should {
 
-      "parse a fourth file after three others were opened, edited and closed" in wantedButNotYet {
-        // today a file that was parsed and never verified keeps one of three places for good
+      "parse a fourth file after three others were opened, edited and closed" in {
+        // a file that was parsed and never verified must not keep one of the three places
         val server = startServer("default", "--serverMode", "LSP", "--singleClient")
         val client = connect(server)
         try {
@@ -543,9 +573,8 @@ class LspBlackBoxTests extends BlackBoxSuite {
 
     "it has three threads" should {
 
-      "report that a verification runs, and answer a stop, while it runs" in wantedButNotYet {
-        // today neither arrives before the verification has ended by itself. Three threads are
-        // the default on a machine with up to three cores.
+      "report that a verification runs, and answer a stop, while it runs" in {
+        // three threads are the default on a machine with up to three cores
         val server = startServer("three-threads", "--serverMode", "LSP", "--singleClient", "--maximumActiveJobs", "1000", "--nThreads", "3")
         val client = connect(server)
         val release = newFile("release")
@@ -609,9 +638,8 @@ class LspBlackBoxTests extends BlackBoxSuite {
 
     "the IDE goes away while a large file's parse result is being stored" should {
 
-      "end with exit code 0" in wantedButNotYet {
-        // today the server's shutdown gives up after a second when the result is still being
-        // stored then: a TimeoutException on standard output, and the process stays
+      "end with exit code 0" in {
+        // storing the result takes longer than the second that the server's shutdown waits
         val server = startServer("left-while-storing", Seq("--serverMode", "LSP", "--singleClient") ++ roomy: _*)
         val client = connect(server)
         val text = (1 to 6000).map(i => s"method m$i(x: Int) returns (y: Int)\n  ensures y == x\n{\n  y := x\n}\n").mkString

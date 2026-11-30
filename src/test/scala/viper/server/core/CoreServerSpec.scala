@@ -24,14 +24,13 @@ import viper.silver.ast
 import viper.silver.ast.{AbstractSourcePosition, HasLineColumn, Program}
 import viper.silver.logger.SilentLogger
 import viper.silver.reporter.{EntityFailureMessage, EntitySuccessMessage, Message, OverallFailureMessage, OverallSuccessMessage}
-import viper.silver.verifier.{AbstractError, VerificationResult, Failure => VerifierFailure, Success => VerifierSuccess}
+import viper.silver.verifier.{VerificationResult, Failure => VerifierFailure, Success => VerifierSuccess}
 
 import java.util.concurrent.CompletableFuture
 import scala.concurrent.duration._
 import scala.concurrent.{Await, Future, Promise}
 import scala.util.{Failure, Success}
 import scala.language.postfixOps
-import viper.server.frontends.lsp.file.RelayActor
 
 /**
   * Although the withServer fixture deals with futures, AnyWordSpec as been purposely chosen over AsyncFlatSpec:
@@ -449,7 +448,7 @@ class CoreServerSpec extends AnyWordSpec with Matchers {
     })
 
     s"verification errors do not get filtered - Viper-IDE Issue #326" in withServer[ViperServerService]({ (core, context) =>
-      // this unit test checks that both errors are correctly collected by the RelayActor
+      // this unit test checks that both errors are correctly collected by the relay
       // The reported errors are equal according to the standard equality on AbstractError even though they occur
       // on different lines.
       implicit val ctx: VerificationExecutionContext = context
@@ -459,11 +458,10 @@ class CoreServerSpec extends AnyWordSpec with Matchers {
       val coordinator = new ClientCoordinator(core)
       coordinator.setClient(new MockClient())
       val fileManager = FileManager(Paths.get(file).toAbsolutePath.toUri.toString, coordinator, None)
-      val jid = verifyCarbonWithCaching(core, file)
-      val relayActorRef = context.actorSystem.actorOf(fileManager.props(Some("carbon")))
-      implicit val askTimeout: Timeout = Timeout(5000 milliseconds)
-      core.streamMessages(jid, relayActorRef, include_ast = true).getOrElse(Future.failed(JobNotFoundException))
-        .flatMap(_ => (relayActorRef ? RelayActor.GetReportedErrors()).mapTo[Seq[AbstractError]])
+      val relay = fileManager.relay(Some("carbon"))
+      val verification = core.verify(file, CarbonConfig(List()), getAstByFileName(file), relay, None, freeSlotOnCancel = false).get
+      verification.done
+        .map(_ => relay.reportedErrors.toSeq.map(_._1))
         .map(actualErrors => {
           val lineNrsOfActualVerificationErrors = actualErrors
             .map(_.pos match {

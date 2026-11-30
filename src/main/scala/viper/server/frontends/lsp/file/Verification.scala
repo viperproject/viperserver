@@ -8,17 +8,15 @@ package viper.server.frontends.lsp.file
 
 import ch.qos.logback.classic.Logger
 import viper.server.frontends.lsp
-import scala.concurrent.Future
-import viper.server.core.ViperBackendConfig
-import viper.server.vsi.{AstJobId, VerJobId}
+import scala.concurrent.{Future, Promise}
+import viper.server.core.{Job, JobOutcome, ViperBackendConfig}
 import scala.concurrent.ExecutionContext
-import java.util.concurrent.{CompletableFuture, TimeUnit}
-import akka.actor.Props
 
 import viper.server.frontends.lsp.VerificationSuccess._
 import viper.server.frontends.lsp.VerificationState._
 
 import viper.silver.verifier.AbstractError
+import viper.silver.ast.Program
 import scala.collection.mutable.HashSet
 import viper.silver.ast.AbstractSourcePosition
 import org.eclipse.lsp4j.Range
@@ -27,38 +25,53 @@ import viper.silver.ast.utility.lsp.RangePosition
 import viper.silver.ast.HasLineColumn
 import viper.silver.ast.LineColumnPosition
 
-case class VerificationHandler(server: lsp.ViperServerService, logger: Logger) {
-  private var waitingOn: Option[Either[AstJobId, VerJobId]] = None
+/** a parse of a file and the relay that its job reports to */
+case class Parse(job: Job[Option[Program]], relay: Relay) {
+
+  /** true once the parse has thrown; such a parse is not used for a verification again */
+  def threw: Boolean = job.finished.value.exists(_.toOption.exists(_.isInstanceOf[JobOutcome.Failed]))
+
+  /** The program of this parse for the verification that follows it (see `Job.programOf`). A
+    * program is passed on as soon as the parser has returned it, while the relay may still be
+    * storing the parse result. Without a program, the verification ends at once, and the verdict
+    * that the IDE is then told is worked out from the errors of the parse. That end is therefore
+    * passed on when the relay has handled these errors.
+    */
+  def program: Future[Option[Program]] = Job.programOf(job.finished.flatMap {
+    case noProgram @ (JobOutcome.Completed(None) | JobOutcome.Failed(_)) => relay.errorsHandled.map(_ => noProgram)(ExecutionContext.parasitic)
+    case other => Future.successful(other)
+  }(ExecutionContext.parasitic))
+}
+
+/** a verification of a file, the relay that its job reports to, and the parse it takes its program from */
+case class Verification(job: Job[Unit], relay: Relay, parse: Parse)
+
+case class VerificationHandler(logger: Logger) {
+  private var waitingOn: Option[Either[Parse, Verification]] = None
 
   def clearWaitingOn(): Unit = {
     logger.info(s"Waiting on is: $waitingOn")
     waitingOn match {
-      case Some(Left(jid)) =>
-        logger.warn(s"Discarding and stopping uncompleted AST job $jid.")
-        server.stopAstConstruction(jid, Some(logger))
+      case Some(Left(parse)) =>
+        logger.warn(s"Discarding and stopping uncompleted AST job ${parse.job.id}.")
+        parse.job.cancel()
       case _ =>
     }
     waitingOn = None
   }
-  def waitOn(ast: AstJobId): Unit = {
+  def waitOn(parse: Parse): Unit = {
     clearWaitingOn()
-    waitingOn = Some(Left(ast))
+    waitingOn = Some(Left(parse))
   }
-  def waitOn(ver: VerJobId): Unit = {
+  def waitOn(ver: Verification): Unit = {
     // Do not `clearWaitingOn` since it contains the AST job we do not want to cancel
-    waitingOn match {
-      case Some(Left(jid)) =>
-        logger.warn(s"Discarding uncompleted AST job $jid (though it will keep running), only keeping handle to verification job.")
-        server.discardAstJob(jid)
-      case _ =>
-    }
     waitingOn = Some(Right(ver))
   }
 
   def isVerifying: Boolean = waitingOn.exists(_.isRight)
   def isAstConstructing: Boolean = waitingOn.exists(_.isLeft)
-  def astHandle: Option[AstJobId] = waitingOn.flatMap(_.left.toOption)
-  def verHandle: Option[VerJobId] = waitingOn.flatMap(_.toOption)
+  def astHandle: Option[Parse] = waitingOn.flatMap(_.left.toOption)
+  def verHandle: Option[Verification] = waitingOn.flatMap(_.toOption)
 }
 
 object VerificationPhase {
@@ -80,15 +93,13 @@ object VerificationPhase {
 }
 
 trait VerificationManager extends ManagesLeaf {
+  /** Stops the verification of this file and tells the IDE at once, without waiting for it to end. */
   def stopRunningVerification(): Future[Boolean] = {
     stop()
-      .map(_ => {
-        coordinator.logger.trace(s"stopVerification has completed for ${file_uri}")
-        val params = lsp.StateChangeParams(Ready.id, verificationCompleted = 0, verificationNeeded = 0, uri = file_uri)
-        coordinator.sendStateChangeNotification(params, Some(this))
-        true
-      })
-      .recover(_ => false)
+    coordinator.logger.trace(s"stopVerification has completed for ${file_uri}")
+    val params = lsp.StateChangeParams(Ready.id, verificationCompleted = 0, verificationNeeded = 0, uri = file_uri)
+    coordinator.sendStateChangeNotification(params, Some(this))
+    Future.successful(true)
   }
 
   implicit def ec: ExecutionContext
@@ -102,21 +113,14 @@ trait VerificationManager extends ManagesLeaf {
       futureCancel.exists(!_.isCompleted) ||
       futureVer.exists(!_.isCompleted)
 
-  var handler: VerificationHandler = VerificationHandler(coordinator.server, coordinator.logger)
+  var handler: VerificationHandler = VerificationHandler(coordinator.logger)
   def getInFuture[T](f: => T): Future[T] = {
     if (neverParsed) {
       runParseTypecheck(content)
     }
-    // Delay the future since `futureAst` returns a future from `watchCompletion` which states:
-    // "Note that this only means the elements have been passed downstream, not that downstream has successfully processed them."
-    val future = futureAst.map(_.andThen(delay(10)(_))).getOrElse(Future.successful(()))
+    // `futureAst` completes when the parser has returned, which is not when the relay has stored the parse result
+    val future = futureAst.getOrElse(Future.successful(()))
     future.map(_ => this.synchronized(f))
-  }
-
-  def delay[T](ms: Int)(block: => T): Future[T] = {
-    // the JDK keeps the time on a thread of its own and hands `block` to `ec` when it is over
-    val afterDelay = CompletableFuture.delayedExecutor(ms.toLong, TimeUnit.MILLISECONDS, (r: Runnable) => ec.execute(r))
-    Future(block)(ExecutionContext.fromExecutor(afterDelay))
   }
 
   //other
@@ -158,6 +162,10 @@ trait VerificationManager extends ManagesLeaf {
     internalErrorMessage = ""
   }
 
+  /** Stops the verification of this file, if there is one, without waiting for it to end. The
+    * returned future completes when the parse of the stopped run has returned: until then no
+    * other parse may start that the stopped one could interfere with.
+    */
   def stop(): Future[Unit] = {
     coordinator.logger.trace(s"stop verification of $file_uri")
     handler.verHandle match {
@@ -165,22 +173,19 @@ trait VerificationManager extends ManagesLeaf {
         coordinator.logger.trace(s"verification of $file_uri did not have to be stopped because there is no ongoing verification")
         Future.unit
       }
-      case Some(verJob) => {
+      case Some(run) => {
         coordinator.logger.info("Aborting running verification.")
         is_aborting = true
-        val stop = coordinator.server.stopVerification(verJob, Some(coordinator.localLogger)).transform(
-          _ => {
-            is_verifying = false
-            lastSuccess = Aborted
-          },
-          e => {
-            coordinator.logger.debug(s"Error aborting verification of $filename: $e")
-            e
-          }
-        )
-        futureCancel = Some(stop)
+        run.relay.switchOff()
+        run.parse.relay.switchOff()
+        coordinator.server.stopVerification(run.job, Some(coordinator.localLogger))
+        run.parse.job.cancel()
+        is_verifying = false
+        lastSuccess = Aborted
+        val parseReturned = run.parse.job.finished.map(_ => ())
+        futureCancel = Some(parseReturned)
         handler.clearWaitingOn()
-        stop
+        parseReturned
       }
     }
   }
@@ -193,13 +198,7 @@ trait VerificationManager extends ManagesLeaf {
       return false
     }
     val backend = ViperBackendConfig(lastBackendClassName.getOrElse("silicon"), lastCustomArgs.getOrElse(""))
-    // Execute all handles
-    startConstructAst(backend, loader, false) match {
-      case None => false
-      case Some(_) => {
-        true
-      }
-    }
+    startConstructAst(backend, loader, false)(_ => ()).isDefined
   }
 
   def reformatFile(): Option[String] = {
@@ -218,62 +217,75 @@ trait VerificationManager extends ManagesLeaf {
     futureCancel.getOrElse(Future.unit).map(_ => {
       lastPhase = None
 
-
-      val astJob = handler.astHandle match {
+      // a parse that threw is not used again
+      handler.astHandle.filterNot(_.threw) match {
         // If an AST job is already running (due file edit or LSP features), reuse it instead of cancelling and rebuilding.
         case Some(existingAst) =>
-          coordinator.logger.info(s"Reusing existing AST job ${existingAst.id} for verification")
+          coordinator.logger.info(s"Reusing existing AST job ${existingAst.job.id} for verification")
           manuallyTriggered = mt
-          existingAst
+          bookVerification(existingAst, backend, backendClassName)
         // Otherwise, start a new AST job for verification.
         case None =>
           handler.clearWaitingOn()
-          startConstructAst(backend, loader, mt) match {
-            case None => return Future.successful(false)
-            case Some(ast) => ast
-          }
-      }
-
-      val verJob = coordinator.server.verifyAst(astJob, file.toString(), backend, Some(coordinator.localLogger))
-      if (verJob.id >= 0) {
-        // Execute all handles
-        this.resetContainers(false)
-        this.resetDiagnostics(false)
-        errorCount = 0
-        diagnosticCount = 0
-        handler.waitOn(verJob)
-        val receiver = props(Some(backendClassName))
-        futureVer = coordinator.server.startStreamingVer(verJob, receiver, Some(coordinator.localLogger))
-        true
-      } else {
-        // Ver pool full — free the orphaned AST slot
-        coordinator.server.discardAstJob(astJob)
-        false
+          startConstructAst(backend, loader, mt)(bookVerification(_, backend, backendClassName)).getOrElse(false)
       }
     })
   }
 
-  private def startConstructAst(backend: ViperBackendConfig, loader: FileContent, mt: Boolean): Option[AstJobId] = {
+  /** Books the verification of the program that `parse` yields; false if the server is busy. The
+    * job is submitted before this file is reset for it. It is therefore given a program of its
+    * own that is there only after the reset, so that it cannot report earlier.
+    */
+  private def bookVerification(parse: Parse, backend: ViperBackendConfig, backendClassName: String): Boolean = {
+    val program = Promise[Option[Program]]()
+    val receiver = relay(Some(backendClassName))
+    coordinator.server.verifyAst(program.future, file.toString(), backend, receiver, Some(coordinator.localLogger)) match {
+      case Some(job) =>
+        try {
+          this.resetContainers(false)
+          this.resetDiagnostics(false)
+          errorCount = 0
+          diagnosticCount = 0
+          handler.waitOn(Verification(job, receiver, parse))
+          futureVer = Some(job.finished.map(_ => ()))
+        } catch {
+          case e: Throwable =>
+            job.cancel()
+            throw e
+        }
+        program.completeWith(parse.program)
+        true
+      case None =>
+        // the parse stays on record and goes on
+        false
+    }
+  }
+
+  /** Starts a parse and puts it on record; None if it was refused. The relay of the parse handles
+    * nothing before this file is reset for it and `andThen` has returned.
+    */
+  private def startConstructAst[T](backend: ViperBackendConfig, loader: FileContent, mt: Boolean)(andThen: Parse => T): Option[T] = {
     coordinator.logger.debug(s"startConstructAst")
     prepareVerification(mt)
 
     val params = lsp.StateChangeParams(lsp.VerificationState.ConstructingAst.id, filename = filename)
     coordinator.sendStateChangeNotification(params, Some(this))
 
-    val astJob = coordinator.server.constructAst(path.toString(), backend, Some(coordinator.localLogger), Some(loader))
-    if (astJob.id >= 0) {
-      this.resetDiagnostics(true)
-      // Execute all handles
-      val newFut = coordinator.server.startStreamingAst(astJob, props(None), Some(coordinator.localLogger))
-      futureAst = newFut
-      handler.waitOn(astJob)
-      Some(astJob)
-    } else {
-      None
-    }
+    val receiver = relay(None)
+    coordinator.server.constructAst(path.toString(), backend, receiver, Some(coordinator.localLogger), Some(loader)).map(job => {
+      try {
+        this.resetDiagnostics(true)
+        val parse = Parse(job, receiver)
+        futureAst = Some(job.finished.map(_ => ()))
+        handler.waitOn(parse)
+        andThen(parse)
+      } finally {
+        receiver.open()
+      }
+    })
   }
 
-  def props(backendClassName: Option[String]): Props
+  def relay(backendClassName: Option[String]): Relay
 
   def processErrors(backendClassName: Option[String], errors: Seq[AbstractError], errorMsgPrefix: Option[String] = None): Unit = {
     val errMsgPrefixWithWhitespace = errorMsgPrefix.map(s => s"$s ").getOrElse("")
