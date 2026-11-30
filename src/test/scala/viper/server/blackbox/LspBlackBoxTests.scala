@@ -328,6 +328,56 @@ class LspBlackBoxTests extends BlackBoxSuite {
       }
     }
 
+    "a stopped verification does not end" should {
+
+      "tell the IDE after five seconds" in {
+        // the stop is answered at once and with success, so it cannot say this
+        val file = project("does not end", verifying)
+        val journal = newFile("journal")
+        open(ide, file)
+        val from = ide.mark
+        verifyScripted(ide, file, "N", journal, newFile("never"), "--scriptStopMs 7000")
+        eventually("the backend runs")(journalOf(journal) == Seq("N started"))
+        ide.stop(file) shouldBe Some(true)
+        ide.stoppedVerify(file)
+        val stoppedAt = System.currentTimeMillis()
+        def hints: Seq[String] = ide.events(from).collect { case o: Other if o.method == "Hint" => o.params }
+        Thread.sleep(3000)
+        hints shouldBe empty
+        eventually("the hint", 4000)(hints.exists(h => h.contains("does not end.vpr") && h.contains("has not ended")))
+        withClue(s"the hint came ${System.currentTimeMillis() - stoppedAt} ms after the stop. ") { hints.size shouldBe 1 }
+        eventually("the backend has ended", 5000)(journalOf(journal).size == 2)
+        ide.awaitQuiet()
+        ide.events(from).collect { case s: StateChange if s.isResult => s } shouldBe empty
+      }
+    }
+
+    "a stopped parse does not end" should {
+
+      "tell the IDE after five seconds, and verify the file again when the parse has ended" in {
+        // a `Verify` waits for the stopped parse of its file, however long that takes
+        val text = "// sleep 8000\n" + verifying
+        val file = project("parse does not end", text)
+        open(ide, file)
+        var from = ide.mark
+        ide.verify(file, customArgs = slowParse)
+        parseStarted(ide, from)
+        Thread.sleep(500)
+        ide.stop(file) shouldBe Some(true)
+        ide.stoppedVerify(file)
+        from = ide.mark
+        ide.verify(file, text = Some(verifying))
+        def hints: Seq[String] = ide.events(from).collect { case o: Other if o.method == "Hint" => o.params }
+        Thread.sleep(3000)
+        hints shouldBe empty
+        eventually("the hint", 4000)(hints.exists(h => h.contains("The parse of parse does not end.vpr") && h.contains("has not ended")))
+        answersOf(ide, file, from) shouldBe empty
+        verdictOf(ide, file, from) shouldBe "Success"
+        ide.awaitQuiet()
+        hints.size shouldBe 1
+      }
+    }
+
     "a verification reports how often quantifiers were instantiated" should {
 
       "ask the IDE to fetch the code lenses again at once, and for the reports that follow a second later" in {

@@ -175,7 +175,7 @@ private[server] object JobEngine {
     * depends on, and not on the job pool, whose threads can all be taken by the very tasks that
     * `body` is about.
     */
-  private[core] def after(delay: FiniteDuration)(body: => Unit): Unit =
+  private[server] def after(delay: FiniteDuration)(body: => Unit): Unit =
     CompletableFuture.delayedExecutor(delay.toNanos, TimeUnit.NANOSECONDS).execute(() => body)
 }
 

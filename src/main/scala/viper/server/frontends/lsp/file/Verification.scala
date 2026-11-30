@@ -9,7 +9,7 @@ package viper.server.frontends.lsp.file
 import ch.qos.logback.classic.Logger
 import viper.server.frontends.lsp
 import scala.concurrent.{Future, Promise}
-import viper.server.core.{Job, JobOutcome, ViperBackendConfig}
+import viper.server.core.{Job, JobEngine, JobOutcome, ViperBackendConfig}
 import scala.concurrent.ExecutionContext
 
 import viper.server.frontends.lsp.VerificationSuccess._
@@ -178,14 +178,31 @@ trait VerificationManager extends ManagesLeaf {
         is_aborting = true
         run.relay.switchOff()
         run.parse.relay.switchOff()
-        coordinator.server.stopVerification(run.job, Some(coordinator.localLogger))
-        run.parse.job.cancel()
+        if (coordinator.server.stopVerification(run.job, Some(coordinator.localLogger))) {
+          hintUnlessEnded(run.job, "verification", "It keeps a thread of ViperServer busy until it does.")
+        }
+        if (run.parse.job.cancel()) {
+          hintUnlessEnded(run.parse.job, "parse", s"$filename is not verified again until it does.")
+        }
         is_verifying = false
         lastSuccess = Aborted
         val parseReturned = run.parse.job.finished.map(_ => ())
         futureCancel = Some(parseReturned)
         handler.clearWaitingOn()
         parseReturned
+      }
+    }
+  }
+
+  /** A stopped job that ignores its interrupt goes on: a verification keeps its thread, and a
+    * parse also keeps the next `Verify` of its file waiting. Nothing else tells the IDE: the
+    * stop has long been answered by then.
+    */
+  private def hintUnlessEnded(stopped: Job[_], what: String, consequence: String): Unit = {
+    val limit = coordinator.server.cancelLimit
+    JobEngine.after(limit) {
+      if (!stopped.finished.isCompleted) {
+        coordinator.hint(s"The $what of $filename was stopped ${limit.toSeconds} seconds ago and has not ended. $consequence")
       }
     }
   }
