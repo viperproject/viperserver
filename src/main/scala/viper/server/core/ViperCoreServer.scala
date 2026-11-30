@@ -11,13 +11,13 @@ import akka.actor.ActorRef
 import akka.util.Timeout
 import ch.qos.logback.classic.Logger
 import viper.server.ViperConfig
-import viper.server.vsi.{AstHandle, AstJobId, VerJobId, VerificationServer}
+import viper.server.vsi.{AstHandle, AstJobId, Envelope, VerJobId, VerificationServer}
 import viper.silver.ast.Program
 import viper.silver.ast.utility.FileLoader
 import viper.silver.logger.ViperLogger
 
 import scala.concurrent.duration._
-import scala.concurrent.Future
+import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.language.postfixOps
 
 abstract class ViperCoreServer(val config: ViperConfig)(implicit val executor: VerificationExecutionContext) extends VerificationServer with ViperPost {
@@ -125,6 +125,96 @@ abstract class ViperCoreServer(val config: ViperConfig)(implicit val executor: V
     ver_id
   }
 
+  // --- Jobs that report to a listener ---
+  // They are run by a `JobEngine` and have nothing to do with the jobs above, which have ids and
+  // streams: `--maximumActiveJobs` applies to each of the two on its own.
+
+  private val lifecycleLock = new Object
+  // both guarded by `lifecycleLock`:
+  /** created by the first submission after a `start`, given up by `stop` */
+  private var engine: JobEngine = _
+  /** the result of the last `stop` */
+  private var stopResult: Future[List[String]] = _
+
+  private[server] def jobEngine: JobEngine = lifecycleLock.synchronized {
+    if (!isRunning) {
+      throw new IllegalStateException("Instance of ViperCoreServer already stopped")
+    }
+    if (engine == null) {
+      engine = new JobEngine(config.maximumActiveJobs(), runnable => executor.execute(runnable), (e: Envelope) => unpack(e),
+        logJobError, logJobWarning, cancelLimit)
+    }
+    engine
+  }
+
+  /** where a listener that throws is logged */
+  private[server] def logJobError(what: String, cause: Throwable): Unit = globalLogger.error(what, cause)
+  /** where a cancelled job is logged whose task does not return */
+  private[server] def logJobWarning(what: String): Unit = globalLogger.warn(what)
+  /** how long the task of a cancelled job may take to return before that is logged */
+  private[server] def cancelLimit: FiniteDuration = JobEngine.defaultLimit
+
+  /** Parses, type-checks and translates `file`. The job starts at once and reports to `listener`.
+    * Its result is the program, or None if the file has errors, which are reported as messages.
+    * Returns None if as many AST jobs are active as `--maximumActiveJobs` allows. Throws
+    * `IllegalStateException` if the server is not running. If the job cannot be started, e.g.
+    * because the executor has been shut down, the call throws, nothing is left behind and the
+    * listener is not called.
+    */
+  def requestAst(file: String, backend_config: ViperBackendConfig, listener: JobListener[Option[Program]],
+                 localLogger: Option[Logger], loader: Option[FileLoader]): Option[Job[Option[Program]]] = {
+    require(config != null)
+    val logger = combineLoggers(localLogger)
+    val task = new AstWorker(file, backend_config.toList, logger, config, loader)(executor)
+    val job = jobEngine.submit(JobKind.Ast, task, listener, freeSlotOnCancel = false)
+    job match {
+      case Some(j) => logger.info(s"AST process #${j.id} has successfully started.")
+      case None => logger.error(s"Could not start AST process. " +
+        s"The maximum number of active AST jobs are currently running (${config.maximumActiveJobs()}).")
+    }
+    job
+  }
+
+  /** Verifies `program` with the given backend. The job starts at once and reports to `listener`.
+    * Returns None if as many verification jobs are active as `--maximumActiveJobs` allows; throws
+    * like `requestAst`.
+    *
+    * @param freeSlotOnCancel whether a cancel of the job frees its slot at once instead of when
+    *                         the backend's teardown has finished; a job that takes the slot can
+    *                         then run while the cancelled one is still tearing down
+    */
+  def verify(programId: String, backend_config: ViperBackendConfig, program: Program, listener: JobListener[Unit],
+             localLogger: Option[Logger], freeSlotOnCancel: Boolean): Option[Job[Unit]] = {
+    require(program != null && backend_config != null)
+    val logger = combineLoggers(localLogger)
+    val task = new VerificationWorker(backend_config.toList, programId, program, logger, config)(executor)
+    logged(jobEngine.submit(JobKind.Verification, task, listener, freeSlotOnCancel), logger)
+  }
+
+  /** Verifies the program that `program` yields, e.g. the one that an AST job constructs (see
+    * `Job.programOf`). The job is accepted or refused in this call, and from then on it holds its
+    * slot and can be cancelled. It starts when the program is there. It ends as `Completed`
+    * without having reported anything if there is none, as `Failed` if `program` fails, and as
+    * `Cancelled` if `program` is the result of a job that was cancelled.
+    */
+  def verify(programId: String, backend_config: ViperBackendConfig, program: Future[Option[Program]], listener: JobListener[Unit],
+             localLogger: Option[Logger], freeSlotOnCancel: Boolean): Option[Job[Unit]] = {
+    require(program != null && backend_config != null)
+    val logger = combineLoggers(localLogger)
+    val args = backend_config.toList
+    val mkTask = (p: Program) => new VerificationWorker(args, programId, p, logger, config)(executor)
+    logged(jobEngine.submitWaiting(JobKind.Verification, program, mkTask, (), listener, freeSlotOnCancel), logger)
+  }
+
+  private def logged(job: Option[Job[Unit]], logger: Logger): Option[Job[Unit]] = {
+    job match {
+      case Some(j) => logger.info(s"Verification process #${j.id} has successfully started.")
+      case None => logger.error(s"Could not start verification process. " +
+        s"The maximum number of active verification jobs are currently running (${config.maximumActiveJobs()}).")
+    }
+    job
+  }
+
   override def streamMessages(jid: VerJobId, clientActor: ActorRef, include_ast: Boolean): Option[Future[Done]] = {
     globalLogger.info(s"Streaming results for job #${jid.id}.")
     super.streamMessages(jid, clientActor, include_ast)
@@ -164,8 +254,43 @@ abstract class ViperCoreServer(val config: ViperConfig)(implicit val executor: V
     }
   }
 
-  override def stop(): Future[List[String]] = {
-    globalLogger.info(s"Stopping ViperCoreServer")
-    super.stop()
+  /** Stops the server; see `stop(limit)` with a limit of five seconds. */
+  override def stop(): Future[List[String]] = stop(JobEngine.defaultLimit)
+
+  /** Stops the server: all jobs are cancelled and no job is accepted afterwards. The actor system
+    * and the executor are not terminated; they are the responsibility of the caller.
+    *
+    * For the jobs that report to a listener the returned future waits until their tasks have
+    * returned, but no longer than `limit`, and it then names the ones that have not. A second
+    * call returns the future of the first. Throws `IllegalStateException` on a server that was
+    * never started.
+    */
+  def stop(limit: FiniteDuration): Future[List[String]] = {
+    val promise = Promise[List[String]]()
+    val earlierOrMine = lifecycleLock.synchronized {
+      if (!isRunning) {
+        if (stopResult == null) {
+          throw new IllegalStateException("Instance of ViperCoreServer already stopped")
+        }
+        Left(stopResult)
+      } else {
+        globalLogger.info(s"Stopping ViperCoreServer")
+        stopResult = promise.future
+        val mine = engine
+        // a server that is started again gets a new one:
+        engine = null
+        Right((mine, super.stop()))
+      }
+    }
+    earlierOrMine match {
+      case Left(earlier) => earlier
+      case Right((mine, streamJobs)) =>
+        // outside the lock: cancelling a job runs whatever reacts to its end
+        val listenerJobs = if (mine == null) Future.successful(Nil) else mine.stop(limit)
+        promise.completeWith(streamJobs.transformWith(replies =>
+          listenerJobs.transform(names => replies.map(_ ++ names.getOrElse(Nil)))(ExecutionContext.parasitic)
+        )(ExecutionContext.parasitic))
+        promise.future
+    }
   }
 }

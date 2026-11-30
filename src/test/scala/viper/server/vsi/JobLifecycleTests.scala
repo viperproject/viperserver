@@ -12,7 +12,7 @@ import ch.qos.logback.classic.Logger
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 import org.slf4j.LoggerFactory
-import viper.server.core.{DefaultVerificationExecutionContext, VerificationExecutionContext}
+import viper.server.core.{DefaultVerificationExecutionContext, JobRun, VerificationExecutionContext}
 
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, FutureTask, TimeUnit}
 import scala.concurrent.duration._
@@ -189,6 +189,32 @@ class TeardownTask extends MessageStreamingTask[Unit] {
   }
 }
 
+/** A task that does what `body` says and nothing else. Unlike the real workers and [[ScriptedTask]]
+  * it catches nothing and registers no end unless `body` does.
+  */
+class RawTask[T](body: RawTask[T] => T) extends MessageStreamingTask[T] {
+
+  type A = String
+  override def pack(m: String): Envelope = ProbeEnvelope(m)
+  override def unpack(e: Envelope): String = e.asInstanceOf[ProbeEnvelope].s
+
+  private val logger: Logger = LoggerFactory.getLogger(getClass.getName).asInstanceOf[Logger]
+
+  /** counted down once the callable has started */
+  val started = new CountDownLatch(1)
+  /** the thread that runs the callable */
+  @volatile var thread: Thread = _
+
+  def say(msg: String): Unit = enqueueMessage(pack(msg), logger)
+  def end(success: Boolean): Unit = registerTaskEnd(success, logger)
+
+  override def call(): T = {
+    thread = Thread.currentThread()
+    started.countDown()
+    body(this)
+  }
+}
+
 /** The default execution context with one addition: while `holdTasks` is set, a job's task is
   * accepted but not run before `releaseTasks()` is called. This is what a job sees whose task
   * waits for a free thread of a busy pool. Everything else that is executed, such as the callbacks
@@ -203,7 +229,7 @@ class HoldingExecutionContext(actorSystemName: String, threadPoolSize: Int)
   def heldTasks: Int = held.size()
 
   override def execute(runnable: Runnable): Unit = runnable match {
-    case task: FutureTask[_] if holdTasks => held.add(task)
+    case _: FutureTask[_] | _: JobRun if holdTasks => held.add(runnable)
     case _ => super.execute(runnable)
   }
 
@@ -553,6 +579,36 @@ class JobLifecycleTests extends AnyWordSpec with Matchers {
       await(server.subscribe(jid, includeAst = true)) shouldBe List("m1")
       awaitLatch(task.finished)
       await(server.interruptVerification(jid)) shouldBe false
+    }
+
+    "not let the interrupt that was meant for one job reach a later job on the same thread" in withServer() { server =>
+      // like a backend's teardown, these tasks return with the interrupt flag of their thread set:
+      val interrupted = (1 to 3).map(_ => new RawTask[Unit](t => {
+        t.say("first")
+        try new CountDownLatch(1).await() catch { case _: InterruptedException => Thread.currentThread().interrupt() }
+        t.end(success = false)
+      }))
+      val jids = interrupted.map(server.startVerification)
+      val streams = jids.map(jid => server.subscribe(jid, includeAst = true))
+      interrupted.foreach(task => awaitLatch(task.started))
+      jids.foreach(jid => await(server.interruptVerification(jid)) shouldBe true)
+      streams.foreach(stream => await(stream) shouldBe List("first"))
+      eventually(server.activeVerificationJobs == 0)
+
+      val flags = new ConcurrentLinkedQueue[Boolean]()
+      val later = (1 to 40).map { _ =>
+        val task = new RawTask[Unit](t => {
+          flags.add(Thread.currentThread().isInterrupted)
+          t.say("later")
+          t.end(success = true)
+        })
+        await(server.subscribe(server.startVerification(task), includeAst = true)) shouldBe List("later")
+        eventually(server.activeVerificationJobs == 0)
+        task
+      }
+      flags should not contain true
+      // or the test showed nothing:
+      later.map(_.thread).toSet.intersect(interrupted.map(_.thread).toSet) should not be empty
     }
 
     "interrupt a running AST job and complete its stream" in withServer() { server =>
