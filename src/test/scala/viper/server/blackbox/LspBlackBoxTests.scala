@@ -544,7 +544,8 @@ class LspBlackBoxTests extends BlackBoxSuite {
 
       "carry out a later `Verify` of a file whose verification was refused because the server was busy" in {
         // the refused verification leaves a parse on record, which the later `Verify` uses
-        val server = startServer("one-job", "--serverMode", "LSP", "--maximumActiveJobs", "1")
+        // two IDEs hold four pool threads, which is all that a machine with four cores has by default
+        val server = startServer("one-job", "--serverMode", "LSP", "--maximumActiveJobs", "1", "--nThreads", "8")
         val busy = connect(server)
         val other = connect(server)
         try {

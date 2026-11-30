@@ -583,14 +583,17 @@ class JobLifecycleTests extends AnyWordSpec with Matchers {
 
     "not let the interrupt that was meant for one job reach a later job on the same thread" in withServer() { server =>
       // like a backend's teardown, these tasks return with the interrupt flag of their thread set:
+      val said = new CountDownLatch(3)
       val interrupted = (1 to 3).map(_ => new RawTask[Unit](t => {
         t.say("first")
+        said.countDown()
         try new CountDownLatch(1).await() catch { case _: InterruptedException => Thread.currentThread().interrupt() }
         t.end(success = false)
       }))
       val jids = interrupted.map(server.startVerification)
       val streams = jids.map(jid => server.subscribe(jid, includeAst = true))
-      interrupted.foreach(task => awaitLatch(task.started))
+      // an interrupt that arrives while a task reports makes it throw, and then it registers no end
+      awaitLatch(said)
       jids.foreach(jid => await(server.interruptVerification(jid)) shouldBe true)
       streams.foreach(stream => await(stream) shouldBe List("first"))
       eventually(server.activeVerificationJobs == 0)
