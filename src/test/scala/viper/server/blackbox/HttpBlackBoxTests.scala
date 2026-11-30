@@ -726,8 +726,15 @@ class HttpBlackBoxTests extends BlackBoxSuite {
           // both run before either can end
           eventually("both verifications run")(journalOf(journal).toSet == Set("A started", "B started"))
           Files.createFile(release)
-          streams.foreach(_.finish()._2 shouldBe Complete)
-          journalOf(journal).drop(2).toSet shouldBe Set("A finished", "B finished")
+          val results = streams.map(_.finish())
+          val journalThen = journalOf(journal)
+          val seen = Seq("A", "B").zip(streams).zip(results).map { case ((name, stream), (body, ending)) =>
+            s"$name: status ${stream.head.status}, $ending, body:\n$body"
+          }
+          withClue(s"the journal was $journalThen, and the two results were\n${seen.mkString("\n")}\n") {
+            results.foreach(_._2 shouldBe Complete)
+            journalThen.drop(2).toSet shouldBe Set("A finished", "B finished")
+          }
         } finally {
           streams.foreach(_.close())
         }
