@@ -112,12 +112,9 @@ trait VerificationManager extends ManagesLeaf {
     future.map(_ => this.synchronized(f))
   }
 
-  private val system = akka.actor.ActorSystem("delayer")
   def delay[T](ms: Int)(block: => T): Future[T] = {
     import scala.concurrent.duration._
-    akka.pattern.after(ms.millis, system.scheduler) {
-      Future(block)
-    }
+    lsp.LspTimer.after(ms.millis)(block)
   }
 
   //other

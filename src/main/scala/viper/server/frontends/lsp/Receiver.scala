@@ -122,7 +122,7 @@ trait LanguageReceiver extends StandardReceiver with LanguageServer {
     // we instruct the server to stop all verifications but we only wait for 2s for their completion since
     // the LSP client expects a response within 3s
     val stopVerifications = coordinator.stopAllRunningVerifications()
-    val timeout = akka.pattern.after(2 seconds)(Future.unit)(executor.actorSystem)
+    val timeout = LspTimer.after(2 seconds)(())(executor)
     Future.firstCompletedOf(Seq(stopVerifications, timeout)).asJava.thenApply(_ => null.asInstanceOf[AnyRef]).toCompletableFuture()
   }
 

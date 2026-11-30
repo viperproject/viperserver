@@ -256,6 +256,34 @@ class LspBlackBoxTests extends BlackBoxSuite {
       }
     }
 
+    "a verification reports how often quantifiers were instantiated" should {
+
+      "ask the IDE to fetch the code lenses again at once, and for the reports that follow a second later" in {
+        val file = project("quantifier", verifying)
+        val journal = newFile("journal")
+        val release = newFile("release")
+        open(ide, file)
+        val verifyFrom = ide.mark
+        // a prover names a quantifier by its place in the program
+        val quantifier = "\"prog." + file + "@1@1@1@7\""
+        verifyScripted(ide, file, "Q", journal, release, s"--scriptRunMs 1500 --scriptQuantifier $quantifier")
+        eventually("the backend runs")(journalOf(journal) == Seq("Q started"))
+        ide.awaitQuiet()
+        val from = ide.mark
+        // three reports come within a third of a second
+        def requests: Seq[Long] = ide.events(from).collect { case r: ServerRequest if r.method == "workspace/codeLens/refresh" => r.at }
+        eventually("the request that follows the first report", 10000)(requests.nonEmpty)
+        eventually("the request for the later reports", 5000)(requests.size >= 2)
+        Thread.sleep(1500)
+        withClue(s"the requests came at ${requests.mkString(", ")} ms. ") {
+          requests.size shouldBe 2
+          (requests(1) - requests.head) should (be >= 800L and be <= 2000L)
+        }
+        Files.createFile(release)
+        verdictOf(ide, file, verifyFrom) shouldBe "Success"
+      }
+    }
+
     "a verification has been stopped or replaced" should {
 
       "answer the `Verify` that replaces a running verification of the same file, and only that one" in wantedButNotYet {
@@ -490,6 +518,29 @@ class LspBlackBoxTests extends BlackBoxSuite {
         } finally {
           Files.createFile(release)
           Thread.sleep(500)
+          client.close()
+        }
+      }
+    }
+
+    "the IDE sends `shutdown` while a file is being parsed for its verification" should {
+
+      "answer within three seconds, although the parser takes longer" in {
+        // the IDE waits three seconds for this answer; the server gives the verifications two to stop
+        val server = startServer("shutdown", Seq("--serverMode", "LSP", "--singleClient") ++ roomy: _*)
+        val client = connect(server)
+        try {
+          val file = project("shut down", "// sleep 8000\n" + verifying)
+          open(client, file)
+          val from = client.mark
+          client.verify(file, customArgs = slowParse)
+          parseStarted(client, from)
+          Thread.sleep(500)
+          val start = System.nanoTime()
+          client.server.shutdown().get(20, java.util.concurrent.TimeUnit.SECONDS)
+          val took = (System.nanoTime() - start) / 1000000
+          withClue(s"the answer took $took ms. ") { took should be < 3000L }
+        } finally {
           client.close()
         }
       }

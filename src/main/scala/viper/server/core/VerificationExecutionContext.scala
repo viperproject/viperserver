@@ -57,7 +57,10 @@ class DefaultVerificationExecutionContext(actorSystemName: String = "Actor_Syste
       private val mCount = new AtomicInteger(1)
       override def newThread(runnable: Runnable): Thread = {
         val threadName = s"$threadNamePrefix-${mCount.getAndIncrement()}"
-        new Thread(null, runnable, threadName, threadStackSize)
+        val thread = new Thread(null, runnable, threadName, threadStackSize)
+        // otherwise a thread takes over the flag of the thread that happens to create it
+        thread.setDaemon(false)
+        thread
       }
     })
   override def executorService: ExecutorService = service
