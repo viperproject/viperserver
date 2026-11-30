@@ -170,11 +170,13 @@ private[server] object JobEngine {
     */
   val defaultLimit: FiniteDuration = 5.seconds
 
-  /** Runs `body` once `delay` has passed, on the JDK's shared delay thread. `body` has to be
-    * short and must not block.
+  /** Runs `body` once `delay` has passed. The JDK keeps the time on its shared delay thread and
+    * runs `body` on its common pool: not on the delay thread, which every delay in the process
+    * depends on, and not on the job pool, whose threads can all be taken by the very tasks that
+    * `body` is about.
     */
   private[core] def after(delay: FiniteDuration)(body: => Unit): Unit =
-    CompletableFuture.delayedExecutor(delay.toNanos, TimeUnit.NANOSECONDS, (r: Runnable) => r.run()).execute(() => body)
+    CompletableFuture.delayedExecutor(delay.toNanos, TimeUnit.NANOSECONDS).execute(() => body)
 }
 
 /** what the engine hands to the job pool: the task of one job with the engine's bookkeeping around it */
