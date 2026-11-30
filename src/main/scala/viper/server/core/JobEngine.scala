@@ -7,7 +7,7 @@
 package viper.server.core
 
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.{LinkedBlockingQueue, ScheduledFuture, ScheduledThreadPoolExecutor, TimeUnit}
+import java.util.concurrent.{CompletableFuture, LinkedBlockingQueue, TimeUnit}
 
 import viper.server.vsi.{Envelope, MessageStreamingTask}
 import viper.silver.reporter.Message
@@ -152,15 +152,12 @@ private[server] final class JobEngine(val maxActiveJobs: Int,
     if (jobs.isEmpty) {
       promise.success(Nil)
     } else {
-      val atLimit = JobEngine.after(limit) {
+      JobEngine.after(limit) {
         promise.trySuccess(jobs.filterNot(_.finished.isCompleted).map(job => s"${job.name} has not ended."))
       }
       val running = new AtomicInteger(jobs.size)
       jobs.foreach(_.finished.onComplete(_ =>
-        if (running.decrementAndGet() == 0) {
-          atLimit.cancel(false)
-          promise.trySuccess(Nil)
-        }
+        if (running.decrementAndGet() == 0) promise.trySuccess(Nil)
       )(ExecutionContext.parasitic))
     }
   }
@@ -173,21 +170,11 @@ private[server] object JobEngine {
     */
   val defaultLimit: FiniteDuration = 5.seconds
 
-  /** One thread for all engines, for the two limits above. It is a daemon thread and is never
-    * stopped. What it runs is short and does not block.
+  /** Runs `body` once `delay` has passed, on the JDK's shared delay thread. `body` has to be
+    * short and must not block.
     */
-  private lazy val timer: ScheduledThreadPoolExecutor = {
-    val executor = new ScheduledThreadPoolExecutor(1, (runnable: Runnable) => {
-      val thread = new Thread(runnable, "job-engine-timer")
-      thread.setDaemon(true)
-      thread
-    })
-    executor.setRemoveOnCancelPolicy(true)
-    executor
-  }
-
-  private[core] def after(delay: FiniteDuration)(body: => Unit): ScheduledFuture[_] =
-    timer.schedule((() => try body catch { case NonFatal(_) => }): Runnable, delay.toNanos, TimeUnit.NANOSECONDS)
+  private[core] def after(delay: FiniteDuration)(body: => Unit): Unit =
+    CompletableFuture.delayedExecutor(delay.toNanos, TimeUnit.NANOSECONDS, (r: Runnable) => r.run()).execute(() => body)
 }
 
 /** what the engine hands to the job pool: the task of one job with the engine's bookkeeping around it */
