@@ -25,9 +25,12 @@ class LspBlackBoxTests extends BlackBoxSuite {
 
   import LspClient._
 
-  /** The options of the servers here: as the IDE starts a server, plus room. A server with
-    * default options can parse three files in its life, which has a test of its own below. */
-  private val roomy = Seq("--maximumActiveJobs", "1000")
+  /** The options of the servers here: as the IDE starts a server, plus room for jobs and a pool
+    * of the same size on every machine. By default the pool has as many threads as the machine
+    * has cores and at least three. A connection holds two of them, so with three a verification or
+    * a parse takes the last one, and whatever else needs a pool thread waits until it has ended.
+    * A server with default options and one with three threads have tests of their own below. */
+  private val roomy = Seq("--maximumActiveJobs", "1000", "--nThreads", "8")
 
   private var ide: LspClient = _
   /** a second server and its IDE, for the tests of what is wanted: a `Verify` that is never
@@ -544,7 +547,7 @@ class LspBlackBoxTests extends BlackBoxSuite {
 
       "carry out a later `Verify` of a file whose verification was refused because the server was busy" in {
         // the refused verification leaves a parse on record, which the later `Verify` uses
-        // two IDEs hold four pool threads, which is all that a machine with four cores has by default
+        // two IDEs hold four pool threads
         val server = startServer("one-job", "--serverMode", "LSP", "--maximumActiveJobs", "1", "--nThreads", "8")
         val busy = connect(server)
         val other = connect(server)
