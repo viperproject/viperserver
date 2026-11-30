@@ -12,10 +12,8 @@ import viper.silver.ast.utility.lsp._
 import viper.silver.ast.LineColumnPosition
 import java.nio.file.Paths
 import scala.collection.mutable.HashSet
-import scala.concurrent.duration.FiniteDuration
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.{CompletableFuture, TimeUnit}
 import scala.concurrent.ExecutionContext
-import viper.server.frontends.lsp.LspTimer
 
 trait QuantifierCodeLens extends ProjectAware {
   implicit val ec: ExecutionContext
@@ -86,7 +84,9 @@ trait QuantifierCodeLens extends ProjectAware {
       if (delta > refreshRate) {
         doRefresh()
       } else {
-        LspTimer.schedule(FiniteDuration(refreshRate - delta, TimeUnit.MILLISECONDS))(doRefresh())
+        // the JDK keeps the time on a thread of its own and hands the refresh to `ec` when it is over
+        CompletableFuture.delayedExecutor(refreshRate - delta, TimeUnit.MILLISECONDS, (r: Runnable) => ec.execute(r))
+          .execute(() => doRefresh())
       }
     }
   }

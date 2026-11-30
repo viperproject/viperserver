@@ -12,6 +12,7 @@ import scala.concurrent.Future
 import viper.server.core.ViperBackendConfig
 import viper.server.vsi.{AstJobId, VerJobId}
 import scala.concurrent.ExecutionContext
+import java.util.concurrent.{CompletableFuture, TimeUnit}
 import akka.actor.Props
 
 import viper.server.frontends.lsp.VerificationSuccess._
@@ -113,8 +114,9 @@ trait VerificationManager extends ManagesLeaf {
   }
 
   def delay[T](ms: Int)(block: => T): Future[T] = {
-    import scala.concurrent.duration._
-    lsp.LspTimer.after(ms.millis)(block)
+    // the JDK keeps the time on a thread of its own and hands `block` to `ec` when it is over
+    val afterDelay = CompletableFuture.delayedExecutor(ms.toLong, TimeUnit.MILLISECONDS, (r: Runnable) => ec.execute(r))
+    Future(block)(ExecutionContext.fromExecutor(afterDelay))
   }
 
   //other

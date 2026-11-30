@@ -6,7 +6,7 @@
 
 package viper.server.frontends.lsp
 
-import java.util.concurrent.CompletableFuture
+import java.util.concurrent.{CompletableFuture, TimeUnit}
 import org.eclipse.lsp4j.jsonrpc.messages.{Either, Either3}
 import org.eclipse.lsp4j.jsonrpc.services.{JsonNotification, JsonRequest}
 import org.eclipse.lsp4j.services.{LanguageClient, LanguageClientAware, LanguageServer, TextDocumentService, WorkspaceService}
@@ -16,11 +16,9 @@ import viper.server.core.VerificationExecutionContext
 import viper.viperserver.BuildInfo
 
 import scala.annotation.nowarn
-import scala.concurrent.Future
-import scala.concurrent.duration.DurationInt
+import scala.concurrent.{ExecutionContext, Future}
 import scala.jdk.CollectionConverters._
 import scala.jdk.FutureConverters._
-import scala.language.postfixOps
 
 trait StandardReceiver {
   val coordinator: ClientCoordinator
@@ -122,7 +120,8 @@ trait LanguageReceiver extends StandardReceiver with LanguageServer {
     // we instruct the server to stop all verifications but we only wait for 2s for their completion since
     // the LSP client expects a response within 3s
     val stopVerifications = coordinator.stopAllRunningVerifications()
-    val timeout = LspTimer.after(2 seconds)(())(executor)
+    val afterTwoSeconds = CompletableFuture.delayedExecutor(2, TimeUnit.SECONDS, (r: Runnable) => executor.execute(r))
+    val timeout = Future(())(ExecutionContext.fromExecutor(afterTwoSeconds))
     Future.firstCompletedOf(Seq(stopVerifications, timeout)).asJava.thenApply(_ => null.asInstanceOf[AnyRef]).toCompletableFuture()
   }
 
