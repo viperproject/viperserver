@@ -255,6 +255,28 @@ final class LspClient(port: Int) extends AutoCloseable {
     server.verify(params)
   }
 
+  /** the names of the symbols the server lists for `file`, nested ones included */
+  def symbolNames(file: Path, timeoutMs: Long = 30000): Seq[String] = {
+    def names(symbol: DocumentSymbol): Seq[String] =
+      symbol.getName +: Option(symbol.getChildren).map(_.asScala.toSeq.flatMap(names)).getOrElse(Seq.empty)
+    val answer = server.getTextDocumentService
+      .documentSymbol(new DocumentSymbolParams(new TextDocumentIdentifier(uriOf(file))))
+      .get(timeoutMs, TimeUnit.MILLISECONDS)
+    Option(answer).map(_.asScala.toSeq).getOrElse(Seq.empty).flatMap { symbol =>
+      if (symbol.isLeft) Seq(symbol.getLeft.getName) else names(symbol.getRight)
+    }
+  }
+
+  /** where the server says the name at this position is defined: the file's URI and the line, both counted from 0 */
+  def definitionsAt(file: Path, line: Int, character: Int, timeoutMs: Long = 30000): Seq[(String, Int)] = {
+    val answer = server.getTextDocumentService
+      .definition(new DefinitionParams(new TextDocumentIdentifier(uriOf(file)), new Position(line, character)))
+      .get(timeoutMs, TimeUnit.MILLISECONDS)
+    if (answer == null) Seq.empty
+    else if (answer.isLeft) answer.getLeft.asScala.toSeq.map(l => (l.getUri, l.getRange.getStart.getLine))
+    else answer.getRight.asScala.toSeq.map(l => (l.getTargetUri, l.getTargetSelectionRange.getStart.getLine))
+  }
+
   /** `StopVerification`; None if the server does not answer in time */
   def stop(file: Path, timeoutMs: Long = 30000): Option[Boolean] = {
     val request = new JsonObject()

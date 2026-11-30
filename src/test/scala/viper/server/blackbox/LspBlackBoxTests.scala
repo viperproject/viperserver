@@ -224,7 +224,53 @@ class LspBlackBoxTests extends BlackBoxSuite {
       }
     }
 
+    "a file is open" should {
+
+      "answer requests for its symbols and for a definition from its last parse, also after an edit" in {
+        val text = "function f(x: Int): Int { x + 1 }\n\nmethod m(a: Int) returns (b: Int)\n{\n  b := f(a)\n}\n"
+        val file = project("symbols", text)
+        open(ide, file)
+        ide.symbolNames(file) shouldBe Seq("f", "x", "m", "a", "b")
+        // the use of `f` in the body of `m`:
+        ide.definitionsAt(file, line = 4, character = 7) shouldBe Seq((uriOf(file), 0))
+
+        edit(ide, file, "// one line more\n" + text.replace("function f(", "function g(").replace("f(a)", "g(a)"))
+        ide.symbolNames(file) shouldBe Seq("g", "x", "m", "a", "b")
+        ide.definitionsAt(file, line = 5, character = 7) shouldBe Seq((uriOf(file), 1))
+      }
+
+      "publish a syntax error that is typed into it, and take it back when the error is corrected, without `Verify`" in {
+        val file = project("typing", verifying)
+        open(ide, file)
+        shownDiagnostics(ide, file) shouldBe empty
+
+        val from = ide.mark
+        edit(ide, file, verifying.replace("returns (y: Int)", "returns (y: Int"))
+        shownDiagnostics(ide, file).size shouldBe 1
+        shownDiagnostics(ide, file).head should include("Parse error")
+
+        edit(ide, file, verifying)
+        shownDiagnostics(ide, file) shouldBe empty
+        // an edit is parsed and not verified:
+        answersOf(ide, file, from) shouldBe empty
+      }
+    }
+
     "a verification is running" should {
+
+      "report its progress before its verdict" in {
+        val text = (1 to 5).map(i => s"method m$i(x: Int) returns (y: Int)\n  ensures y == x\n{\n  y := x\n}\n").mkString("\n")
+        val file = project("progress", text)
+        open(ide, file)
+        val from = ide.mark
+        ide.verify(file)
+        verdictOf(ide, file, from) shouldBe "Success"
+        val states = ide.events(from).collect { case s: StateChange => s }
+        val beforeVerdict = states.takeWhile(!_.isResult)
+        // one report at the start and one for each of the five methods:
+        beforeVerdict.filter(_.state == "VerificationRunning").map(_.progress) shouldBe Seq(0.0, 20.0, 40.0, 60.0, 80.0, 100.0)
+        beforeVerdict.last.state shouldBe "PostProcessing"
+      }
 
       "stop it on `StopVerification`, and say that the file is no longer verified" in {
         val file = project("stopped", verifying)
