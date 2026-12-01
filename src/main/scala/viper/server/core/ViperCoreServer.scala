@@ -17,7 +17,7 @@ import viper.silver.ast.utility.FileLoader
 import viper.silver.logger.ViperLogger
 
 import scala.concurrent.duration._
-import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.concurrent.Future
 import scala.language.postfixOps
 
 abstract class ViperCoreServer(val config: ViperConfig)(implicit val executor: VerificationExecutionContext) extends VerificationServer with ViperPost {
@@ -130,11 +130,8 @@ abstract class ViperCoreServer(val config: ViperConfig)(implicit val executor: V
   // streams: `--maximumActiveJobs` applies to each of the two on its own.
 
   private val lifecycleLock = new Object
-  // both guarded by `lifecycleLock`:
-  /** created by the first submission after a `start`, given up by `stop` */
+  /** created by the first submission after a `start`, given up by `stop`; guarded by `lifecycleLock` */
   private var engine: JobEngine = _
-  /** the result of the last `stop` */
-  private var stopResult: Future[List[String]] = _
 
   private[server] def jobEngine: JobEngine = lifecycleLock.synchronized {
     if (!isRunning) {
@@ -243,43 +240,22 @@ abstract class ViperCoreServer(val config: ViperConfig)(implicit val executor: V
     }
   }
 
-  /** Stops the server; see `stop(limit)` with a limit of five seconds. */
-  override def stop(): Future[List[String]] = stop(JobEngine.defaultLimit)
-
-  /** Stops the server: all jobs are cancelled and no job is accepted afterwards. The actor system
-    * and the executor are not terminated; they are the responsibility of the caller.
-    *
-    * For the jobs that report to a listener the returned future waits until their tasks have
-    * returned, but no longer than `limit`, and it then names the ones that have not. A second
-    * call returns the future of the first. Throws `IllegalStateException` on a server that was
-    * never started.
+  /** Stops the server: all jobs are told to stop, without waiting for them, and no job is
+    * accepted afterwards. The actor system and the executor are not terminated; they are the
+    * responsibility of the caller. Throws `IllegalStateException` on a server that is not
+    * running.
     */
-  def stop(limit: FiniteDuration): Future[List[String]] = {
-    val promise = Promise[List[String]]()
-    val earlierOrMine = lifecycleLock.synchronized {
-      if (!isRunning) {
-        if (stopResult == null) {
-          throw new IllegalStateException("Instance of ViperCoreServer already stopped")
-        }
-        Left(stopResult)
-      } else {
-        globalLogger.info(s"Stopping ViperCoreServer")
-        stopResult = promise.future
-        val mine = engine
-        // a server that is started again gets a new one:
-        engine = null
-        Right((mine, super.stop()))
-      }
+  override def stop(): Future[List[String]] = {
+    globalLogger.info(s"Stopping ViperCoreServer")
+    val (replies, mine) = lifecycleLock.synchronized {
+      val replies = super.stop()
+      val mine = engine
+      // a server that is started again gets a new one:
+      engine = null
+      (replies, mine)
     }
-    earlierOrMine match {
-      case Left(earlier) => earlier
-      case Right((mine, streamJobs)) =>
-        // outside the lock: cancelling a job runs whatever reacts to its end
-        val listenerJobs = if (mine == null) Future.successful(Nil) else mine.stop(limit)
-        promise.completeWith(streamJobs.transformWith(replies =>
-          listenerJobs.transform(names => replies.map(_ ++ names.getOrElse(Nil)))(ExecutionContext.parasitic)
-        )(ExecutionContext.parasitic))
-        promise.future
-    }
+    // outside the lock: cancelling a job runs whatever reacts to its end
+    if (mine != null) mine.stop()
+    replies
   }
 }

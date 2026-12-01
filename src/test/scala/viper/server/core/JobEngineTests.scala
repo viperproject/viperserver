@@ -523,8 +523,6 @@ class JobEngineTests extends AnyWordSpec with Matchers {
 
       await(server.stop()) shouldBe Nil
       assert(!server.isRunning)
-      // the tasks had returned when the future of `stop` completed:
-      assert(ver.finished.isCompleted && ast.finished.isCompleted)
       await(ver.done) shouldBe Cancelled
       await(ast.done) shouldBe Cancelled
       verListener.messages shouldBe List("v1")
@@ -930,7 +928,7 @@ class JobEngineTests extends AnyWordSpec with Matchers {
         stuck.release.countDown()
       }
       await(stuckJob.done) shouldBe Cancelled
-      await(engine.stop(JobEngine.defaultLimit)) shouldBe Nil
+      engine.stop()
     }
   }
 
@@ -1055,21 +1053,15 @@ class JobEngineTests extends AnyWordSpec with Matchers {
       assert(!astTask.started.await(300, TimeUnit.MILLISECONDS))
     }
 
-    "complete at its limit and name the job whose task does not return" in withServer() { server =>
+    "not wait for a task that does not return, and throw when it is called again" in withServer() { server =>
       val waiting = new CountDownLatch(1)
       val task = teardownTask(waiting)
       val job = server.submitVerification(task, new Recorder[Unit]).get
       awaitLatch(waiting)
       try {
-        val start = System.nanoTime()
-        val stopped = server.stop(500.millis)
-        await(stopped) shouldBe List("ver_id_0 has not ended.")
-        val took = (System.nanoTime() - start) / 1000000
-        took should (be >= 450L and be < 5000L)
+        await(server.stop()) shouldBe Nil
         assert(!job.finished.isCompleted)
-        // a second call returns the same future:
-        server.stop() should be theSameInstanceAs stopped
-        server.stop(1.second) should be theSameInstanceAs stopped
+        an[IllegalStateException] should be thrownBy server.stop()
       } finally {
         task.release.countDown()
       }

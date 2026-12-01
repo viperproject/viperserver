@@ -6,7 +6,6 @@
 
 package viper.server.core
 
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.{CompletableFuture, LinkedBlockingQueue, TimeUnit}
 
 import viper.server.vsi.{Envelope, MessageStreamingTask}
@@ -50,7 +49,7 @@ private[server] final class JobEngine(val maxActiveJobs: Int,
   private val nextId = Array(0, 0)
   /** every job that counts: from its submission until its task has returned, or will never run */
   private val onRecord = mutable.LinkedHashSet[EngineJob[_]]()
-  private var stopping: Option[Future[List[String]]] = None
+  private var stopped = false
 
   def activeJobs(kind: JobKind): Int = lock.synchronized(active(kind.index))
 
@@ -78,7 +77,7 @@ private[server] final class JobEngine(val maxActiveJobs: Int,
 
   private def admit[R](kind: JobKind, listener: JobListener[R]): Option[EngineJob[R]] = {
     val admitted = lock.synchronized {
-      if (stopping.isDefined) throw new IllegalStateException("Instance of ViperCoreServer already stopped")
+      if (stopped) throw new IllegalStateException("Instance of ViperCoreServer already stopped")
       if (active(kind.index) >= maxActiveJobs) {
         None
       } else {
@@ -114,50 +113,20 @@ private[server] final class JobEngine(val maxActiveJobs: Int,
     if (onRecord.remove(job)) active(job.kind.index) -= 1
   }
 
-  /** Cancels every job and refuses new ones from now on. The future never fails. It completes when
-    * the task of every job has returned, or when `limit` has passed, and it then names the jobs
-    * whose tasks have not returned. A second call returns the same future.
-    */
-  def stop(limit: FiniteDuration): Future[List[String]] = {
-    val promise = Promise[List[String]]()
-    val earlierOrJobs = lock.synchronized {
-      stopping match {
-        case Some(earlier) => Left(earlier)
-        case None =>
-          stopping = Some(promise.future)
-          Right(onRecord.toList)
-      }
+  /** Cancels every job and refuses new ones from now on. It does not wait for the jobs to end. */
+  def stop(): Unit = {
+    val jobs = lock.synchronized {
+      stopped = true
+      onRecord.toList
     }
-    earlierOrJobs match {
-      case Left(earlier) => earlier
-      case Right(jobs) =>
-        // outside the lock: a job that ends takes it
-        jobs.foreach(_.cancel())
-        awaitReturn(jobs, limit, promise)
-        promise.future
-    }
-  }
-
-  private def awaitReturn(jobs: List[EngineJob[_]], limit: FiniteDuration, promise: Promise[List[String]]): Unit = {
-    if (jobs.isEmpty) {
-      promise.success(Nil)
-    } else {
-      JobEngine.after(limit) {
-        promise.trySuccess(jobs.filterNot(_.finished.isCompleted).map(job => s"${job.name} has not ended."))
-      }
-      val running = new AtomicInteger(jobs.size)
-      jobs.foreach(_.finished.onComplete(_ =>
-        if (running.decrementAndGet() == 0) promise.trySuccess(Nil)
-      )(ExecutionContext.parasitic))
-    }
+    // outside the lock: a job that ends takes it
+    jobs.foreach(_.cancel())
   }
 }
 
 private[server] object JobEngine {
 
-  /** how long `stop()` waits for the tasks of the jobs it cancels, and how long the task of a
-    * cancelled job may take to return before that is logged
-    */
+  /** how long the task of a cancelled job may take to return before that is logged */
   val defaultLimit: FiniteDuration = 5.seconds
 
   /** Runs `body` once `delay` has passed. The JDK keeps the time on its shared delay thread and
