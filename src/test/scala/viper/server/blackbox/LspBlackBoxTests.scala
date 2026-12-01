@@ -25,17 +25,22 @@ class LspBlackBoxTests extends BlackBoxSuite {
 
   import LspClient._
 
-  /** The options of the servers here: as the IDE starts a server, plus room for jobs and a pool
-    * of the same size on every machine. By default the pool has as many threads as the machine
-    * has cores and at least three. A connection holds two of them, so with three a verification or
-    * a parse takes the last one, and whatever else needs a pool thread waits until it has ended.
-    * A server with default options and one with three threads have tests of their own below. */
-  private val roomy = Seq("--maximumActiveJobs", "1000", "--nThreads", "8")
+  /** The options of the servers here: as the IDE starts a server, plus room. A server with
+    * default options has a test of its own below.
+    *
+    * The pool of these servers is the default one: as many threads as the machine has cores, and
+    * at least three. A connection holds two of them, so with three a verification or a parse takes
+    * the last one, and what else needs a pool thread waits until that job has ended. The tests on
+    * these servers hold either way. What is true only with a certain number of threads is tested
+    * on a server that is started with that number, and the test says so. */
+  private val roomy = Seq("--maximumActiveJobs", "1000")
 
   private var ide: LspClient = _
   /** a second server and its IDE, for the tests of what is wanted: a `Verify` that is never
     * answered there does not count against the first one */
   private var ide2: LspClient = _
+  /** a server with four pool threads and its IDE: one thread is free while a job runs */
+  private var fourThreads: LspClient = _
 
   private val verifying = "method m(x: Int) returns (y: Int)\n  ensures y == x\n{\n  y := x\n}\n"
   private val failing = verifying.replace("y == x", "y == x + 1")
@@ -47,8 +52,9 @@ class LspBlackBoxTests extends BlackBoxSuite {
     val second = startServer("second", Seq("--serverMode", "LSP", "--singleClient") ++ roomy: _*)
     ide = connect(first)
     ide2 = connect(second)
+    fourThreads = connect(startServer("four-threads", Seq("--serverMode", "LSP", "--singleClient", "--nThreads", "4") ++ roomy: _*))
     // the first verification of a JVM takes seconds; no test should wait for it
-    Seq(ide, ide2).foreach { client =>
+    Seq(ide, ide2, fourThreads).foreach { client =>
       val file = write(s"warm-up-${client.hashCode}/warm_up.vpr", verifying)
       client.open(file, verifying)
       client.awaitQuiet()
@@ -60,7 +66,7 @@ class LspBlackBoxTests extends BlackBoxSuite {
   }
 
   override def afterAll(): Unit = {
-    Seq(ide, ide2).foreach(client => Option(client).foreach(_.close()))
+    Seq(ide, ide2, fourThreads).foreach(client => Option(client).foreach(_.close()))
     super.afterAll()
   }
 
@@ -333,7 +339,7 @@ class LspBlackBoxTests extends BlackBoxSuite {
 
     "a verification reports how often quantifiers were instantiated" should {
 
-      "ask the IDE to fetch the code lenses again at once, and for the reports that follow a second later" in {
+      "ask the IDE to fetch the code lenses again at once, and once more for the reports that follow" in {
         val file = project("quantifier", verifying)
         val journal = newFile("journal")
         val release = newFile("release")
@@ -347,15 +353,16 @@ class LspBlackBoxTests extends BlackBoxSuite {
         val from = ide.mark
         // three reports come within a third of a second
         def requests: Seq[Long] = ide.events(from).collect { case r: ServerRequest if r.method == "workspace/codeLens/refresh" => r.at }
-        eventually("the request that follows the first report", 10000)(requests.nonEmpty)
+        try eventually("the request that follows the first report", 10000)(requests.nonEmpty)
+        finally Files.createFile(release)
+        verdictOf(ide, file, verifyFrom) shouldBe "Success"
+        // the second request waits for a pool thread, which can be the one of the verification
         eventually("the request for the later reports", 5000)(requests.size >= 2)
-        Thread.sleep(1500)
+        ide.awaitQuiet(quietMs = 1500)
         withClue(s"the requests came at ${requests.mkString(", ")} ms. ") {
           requests.size shouldBe 2
-          (requests(1) - requests.head) should (be >= 800L and be <= 2000L)
+          (requests(1) - requests.head) should be >= 800L
         }
-        Files.createFile(release)
-        verdictOf(ide, file, verifyFrom) shouldBe "Success"
       }
     }
 
@@ -420,34 +427,6 @@ class LspBlackBoxTests extends BlackBoxSuite {
         shownDiagnostics(ide, file) shouldBe empty
       }
 
-      "verify a corrected text five seconds after a stop, although the stopped parse has not ended" in {
-        // the wait for a stopped parse is limited: the parser takes no notice of a stop
-        val file = project("long parse", "// sleep 12000\nmethod m() {\n  var x: Int := true\n}\n")
-        open(ide, file)
-        var from = ide.mark
-        ide.verify(file, customArgs = slowParse)
-        parseStarted(ide, from)
-        val parseEnds = System.currentTimeMillis() + 12000
-        Thread.sleep(500)
-        ide.stop(file) shouldBe Some(true)
-        ide.stoppedVerify(file)
-        val stopped = System.currentTimeMillis()
-
-        from = ide.mark
-        ide.verify(file, text = Some(verifying))
-        verdictOf(ide, file, from) shouldBe "Success"
-        val answered = System.currentTimeMillis()
-        withClue(s"the answer came ${answered - stopped} ms after the stop. ") {
-          (answered - stopped) should be >= 4500L
-          answered should be < parseEnds
-        }
-        // nothing of the stopped parse arrives when it ends
-        Thread.sleep(math.max(0, parseEnds - System.currentTimeMillis()) + 500)
-        ide.awaitQuiet()
-        answersOf(ide, file, from) shouldBe Seq("Success")
-        shownDiagnostics(ide, file) shouldBe empty
-      }
-
       "not verify it when it is closed" in {
         val file = project("closed while parsed", "// sleep 3000\n" + verifying)
         val journal = newFile("journal")
@@ -486,8 +465,8 @@ class LspBlackBoxTests extends BlackBoxSuite {
         ide.events(from).collect { case s: StateChange if s.isResult && s.uri.contains(uriOf(first)) => s } shouldBe empty
       }
 
-      "answer a `StopVerification` within a second, and not verify the file" in {
-        // the stop does not wait for the parser, and no backend is created when the parser has returned
+      "not verify the file after a `StopVerification`" in {
+        // no backend is created when the parser has returned
         val file = project("stopped while parsed", "// sleep 4000\n" + verifying)
         val journal = newFile("journal")
         val release = Files.createFile(newFile("release"))
@@ -497,7 +476,8 @@ class LspBlackBoxTests extends BlackBoxSuite {
         parseStarted(ide2, from)
         Thread.sleep(500)
         try {
-          ide2.stop(file, timeoutMs = 1000) shouldBe Some(true)
+          // the answer needs a pool thread, so it can come only when the parser has returned
+          ide2.stop(file, timeoutMs = 20000) shouldBe Some(true)
           ide2.stoppedVerify(file)
         } finally {
           Thread.sleep(4000) // the parse has ended by now
@@ -547,7 +527,7 @@ class LspBlackBoxTests extends BlackBoxSuite {
 
       "carry out a later `Verify` of a file whose verification was refused because the server was busy" in {
         // the refused verification leaves a parse on record, which the later `Verify` uses
-        // two IDEs hold four pool threads
+        // two IDEs hold four pool threads, so this is true only of a server with more than four
         val server = startServer("one-job", "--serverMode", "LSP", "--maximumActiveJobs", "1", "--nThreads", "8")
         val busy = connect(server)
         val other = connect(server)
@@ -600,6 +580,82 @@ class LspBlackBoxTests extends BlackBoxSuite {
         } finally {
           client.close()
         }
+      }
+    }
+
+    "it has four threads, so that one is free beside those of the connection and of a job" should {
+      // with three threads the same requests and answers wait until the job has ended
+
+      "ask the IDE to fetch the code lenses again at once, and for the reports that follow a second later" in {
+        val file = project("quantifier while it runs", verifying)
+        val journal = newFile("journal")
+        val release = newFile("release")
+        open(fourThreads, file)
+        val verifyFrom = fourThreads.mark
+        // a prover names a quantifier by its place in the program
+        val quantifier = "\"prog." + file + "@1@1@1@7\""
+        verifyScripted(fourThreads, file, "Q", journal, release, s"--scriptRunMs 1500 --scriptQuantifier $quantifier")
+        eventually("the backend runs")(journalOf(journal) == Seq("Q started"))
+        fourThreads.awaitQuiet()
+        val from = fourThreads.mark
+        // three reports come within a third of a second
+        def requests: Seq[Long] = fourThreads.events(from).collect { case r: ServerRequest if r.method == "workspace/codeLens/refresh" => r.at }
+        eventually("the request that follows the first report", 10000)(requests.nonEmpty)
+        eventually("the request for the later reports", 5000)(requests.size >= 2)
+        Thread.sleep(1500)
+        withClue(s"the requests came at ${requests.mkString(", ")} ms. ") {
+          requests.size shouldBe 2
+          (requests(1) - requests.head) should (be >= 800L and be <= 2000L)
+        }
+        Files.createFile(release)
+        verdictOf(fourThreads, file, verifyFrom) shouldBe "Success"
+      }
+
+      "answer a `StopVerification` during a parse within a second" in {
+        // the stop does not wait for the parser
+        val file = project("stopped at once", "// sleep 4000\n" + verifying)
+        val journal = newFile("journal")
+        val release = Files.createFile(newFile("release"))
+        open(fourThreads, file)
+        val from = fourThreads.mark
+        verifyScripted(fourThreads, file, "W", journal, release, s"--plugin ${SleepingPlugin.className}")
+        parseStarted(fourThreads, from)
+        Thread.sleep(500)
+        try {
+          fourThreads.stop(file, timeoutMs = 1000) shouldBe Some(true)
+          fourThreads.stoppedVerify(file)
+        } finally {
+          Thread.sleep(4000) // the parse has ended by now
+          fourThreads.awaitQuiet()
+        }
+      }
+
+      "verify a corrected text five seconds after a stop, although the stopped parse has not ended" in {
+        // the wait for a stopped parse is limited: the parser takes no notice of a stop
+        val file = project("long parse", "// sleep 12000\nmethod m() {\n  var x: Int := true\n}\n")
+        open(fourThreads, file)
+        var from = fourThreads.mark
+        fourThreads.verify(file, customArgs = slowParse)
+        parseStarted(fourThreads, from)
+        val parseEnds = System.currentTimeMillis() + 12000
+        Thread.sleep(500)
+        fourThreads.stop(file) shouldBe Some(true)
+        fourThreads.stoppedVerify(file)
+        val stopped = System.currentTimeMillis()
+
+        from = fourThreads.mark
+        fourThreads.verify(file, text = Some(verifying))
+        verdictOf(fourThreads, file, from) shouldBe "Success"
+        val answered = System.currentTimeMillis()
+        withClue(s"the answer came ${answered - stopped} ms after the stop. ") {
+          (answered - stopped) should be >= 4500L
+          answered should be < parseEnds
+        }
+        // nothing of the stopped parse arrives when it ends
+        Thread.sleep(math.max(0, parseEnds - System.currentTimeMillis()) + 500)
+        fourThreads.awaitQuiet()
+        answersOf(fourThreads, file, from) shouldBe Seq("Success")
+        shownDiagnostics(fourThreads, file) shouldBe empty
       }
     }
 
