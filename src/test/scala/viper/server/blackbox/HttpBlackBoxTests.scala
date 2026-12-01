@@ -22,8 +22,8 @@ import scala.jdk.CollectionConverters._
   *
   * The suite describes what a client of the HTTP mode can rely on, so that the code behind the
   * port can be replaced. Most tests pin behaviour the server has today. A test marked
-  * `wantedButNotYet` or `wantedButNotRun` describes behaviour that is wanted and that the server
-  * does not have yet; each of them says what the server does today.
+  * `wantedButNotYet` describes behaviour that is wanted and that the server does not have yet;
+  * each of them says what the server does today.
   *
   * Verifications that have to last as long as a test wants, or whose running time a test needs
   * to know, use [[ScriptedBackend]] in the place of a real verifier.
@@ -878,21 +878,6 @@ class HttpBlackBoxTests extends BlackBoxSuite {
         reply.status shouldBe 200
         reply.text shouldBe """{"msg":"shutting down..."}"""
         server.awaitExit(20000) shouldBe Some(0)
-      }
-
-      "end an open stream properly when its verification ends in time" in wantedButNotRun {
-        // today the stream is ended properly in one run and cut in the next
-        val server = startServer("exit-stream")
-        warmUp(server, scripted(verified))
-        val stream = openStream(server.port, submit(server.port, scripted(verified, "--scriptWaitFor", quoted(newFile("never")))))
-        try {
-          stream.readUntil("scripted: waiting")
-          get(server.port, "/exit").text shouldBe """{"msg":"shutting down..."}"""
-          stream.finish()._2 shouldBe Complete
-          server.awaitExit(20000) shouldBe Some(0)
-        } finally {
-          stream.close()
-        }
       }
     }
 

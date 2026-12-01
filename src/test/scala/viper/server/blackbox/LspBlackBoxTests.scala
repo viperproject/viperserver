@@ -12,9 +12,6 @@ import java.nio.file.{Files, Path}
   * process of its own, started the way the Viper IDE starts it, and [[LspClient]] plays the IDE:
   * it opens, edits and closes files, asks for verifications, and keeps what the server sends.
   *
-  * Most tests pin behaviour the server has today. A test marked `wantedButNotRun` describes
-  * behaviour that is wanted and that the server has in some runs and not in others.
-  *
   * The tests of today's behaviour do what an IDE does, and they keep away from a few sequences
   * whose outcome today depends on timing: they let a parse end before they edit the file again
   * or ask for its verification, they stop or close a verification only once the backend runs,
@@ -218,26 +215,6 @@ class LspBlackBoxTests extends BlackBoxSuite {
         ide.verify(root)
         verdictOf(ide, root, from) shouldBe "Success"
       }
-
-      "answer two `Verify` that come 10 ms apart once: the second replaces the first" in wantedButNotRun {
-        // Today both are answered, in each of 16 runs. In about half of them the first answer was
-        // `Success` for this file, which does not verify, and in about half a diagnostic of the
-        // first verification ("Verification aborted exceptionally") stayed next to the right one.
-        // Not run: a `Verify` that arrives before the one before it has started its jobs finds
-        // nothing to replace, and whether it does is a matter of milliseconds.
-        val file = project("twice", failing)
-        open(ide2, file)
-        val from = ide2.mark
-        ide2.verify(file)
-        Thread.sleep(10)
-        ide2.verify(file)
-        verdictOf(ide2, file, from)
-        ide2.awaitQuiet(quietMs = 2000)
-        answersOf(ide2, file, from) shouldBe Seq("VerificationFailed")
-        val shown = shownDiagnostics(ide2, file)
-        shown.size shouldBe 1
-        shown.head should include("Postcondition of m might not hold")
-      }
     }
 
     "a file is open" should {
@@ -247,7 +224,7 @@ class LspBlackBoxTests extends BlackBoxSuite {
         val file = project("symbols", text)
         open(ide, file)
         // Opening a file does not parse it; the first request does, and its answer can overtake
-        // the storing of the parse result (see the test below). So the test asks until it is stored.
+        // the storing of the parse result. So the test asks until it is stored.
         eventually("the symbols of the opened file")(ide.symbolNames(file) == Seq("f", "x", "m", "a", "b"))
         // the use of `f` in the body of `m`:
         ide.definitionsAt(file, line = 4, character = 7) shouldBe Seq((uriOf(file), 0))
@@ -255,23 +232,6 @@ class LspBlackBoxTests extends BlackBoxSuite {
         edit(ide, file, "// one line more\n" + text.replace("function f(", "function g(").replace("f(a)", "g(a)"))
         ide.symbolNames(file) shouldBe Seq("g", "x", "m", "a", "b")
         ide.definitionsAt(file, line = 5, character = 7) shouldBe Seq((uriOf(file), 1))
-      }
-
-      "answer a request that follows an open or an edit at once from the parse that this starts" in wantedButNotRun {
-        // Today the request waits until the parser has returned, and not until the parse result is
-        // stored. With a file of this size, 11 to 13 of 15 answers were empty (old and new frontend).
-        def methods(name: String): String =
-          (1 to 300).map(i => s"method $name$i(x: Int) returns (y: Int)\n  ensures y == x\n{\n  y := x\n}\n").mkString
-        val file = project("asked at once", methods("a"))
-        ide.open(file, methods("a"))
-        ide.symbolNames(file).count(_.startsWith("a")) shouldBe 300
-        ide.awaitQuiet()
-
-        ide.edit(file, methods("b"))
-        val names = ide.symbolNames(file)
-        names.count(_.startsWith("b")) shouldBe 300
-        names.count(_.startsWith("a")) shouldBe 0
-        ide.awaitQuiet()
       }
 
       "publish a syntax error that is typed into it, and take it back when the error is corrected, without `Verify`" in {

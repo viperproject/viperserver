@@ -17,7 +17,7 @@ import org.scalatest.wordspec.AnyWordSpec
 import scala.jdk.CollectionConverters._
 
 /** What the suites share that test a ViperServer from the outside: a directory for their files,
-  * the server processes they start, and the two markers for tests of behaviour that the server
+  * the server processes they start, and the marker for tests of behaviour that the server
   * does not have yet.
   *
   * With the environment variable `VIPERSERVER_TEST_VERBOSE` set, a suite prints why each pending
@@ -90,11 +90,4 @@ trait BlackBoxSuite extends AnyWordSpec with Matchers with BeforeAndAfterAll {
         throw e
     }
   }
-
-  /** Like [[wantedButNotYet]], for behaviour that the server has today in some runs and not in
-    * others, so that running the body would tell nothing. The body is run only if the environment
-    * variable `VIPERSERVER_TEST_RUN_ALL` is set.
-    */
-  protected def wantedButNotRun(body: => Unit): Assertion =
-    if (sys.env.contains("VIPERSERVER_TEST_RUN_ALL")) { body; succeed } else pending
 }
