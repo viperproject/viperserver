@@ -288,10 +288,10 @@ class LspBlackBoxTests extends BlackBoxSuite {
         val from = ide.mark
         ide.verify(file)
         backendRuns(ide, from)
-        server.hasChildProcess shouldBe true
+        server.runsSolver shouldBe true
         ide.stop(file) shouldBe Some(true)
         stoppedNotice(ide, file, from)
-        eventually("the verifier has gone", 10000)(!server.hasChildProcess)
+        eventually("the verifier has gone", 10000)(!server.runsSolver)
         ide.awaitQuiet(quietMs = 1500)
         ide.events(from).collect { case s: StateChange if s.isResult => s } shouldBe empty
       }
@@ -302,9 +302,9 @@ class LspBlackBoxTests extends BlackBoxSuite {
         val from = ide.mark
         ide.verify(file)
         backendRuns(ide, from)
-        server.hasChildProcess shouldBe true
+        server.runsSolver shouldBe true
         ide.close(file)
-        eventually("the verifier has gone", 10000)(!server.hasChildProcess)
+        eventually("the verifier has gone", 10000)(!server.runsSolver)
         ide.awaitQuiet(quietMs = 1500)
         ide.events(from).collect { case s: StateChange if s.isResult => s } shouldBe empty
       }
@@ -370,7 +370,7 @@ class LspBlackBoxTests extends BlackBoxSuite {
       "not verify it when it is closed" in {
         // a verification of this program would not end, so that its verifier would still be there
         val text = slowToParse(9, endless)
-        eventually("no verifier is left from the tests before", 10000)(!server.hasChildProcess)
+        eventually("no verifier is left from the tests before", 10000)(!server.runsSolver)
         val parseTime = parseTimeOf(ide, "closed while parsed", text)
         val file = project("closed while parsed", text)
         open(ide, file)
@@ -380,7 +380,7 @@ class LspBlackBoxTests extends BlackBoxSuite {
         Thread.sleep(500)
         ide.close(file)
         Thread.sleep(parseTime * 3 / 2 + 2000) // the parse has ended by now
-        server.hasChildProcess shouldBe false
+        server.runsSolver shouldBe false
         ide.awaitQuiet()
         ide.events(from).collect { case s: StateChange if s.isResult => s } shouldBe empty
       }
@@ -408,7 +408,7 @@ class LspBlackBoxTests extends BlackBoxSuite {
       "not verify the file after a `StopVerification`" in {
         // a verification of this program would not end, so that its verifier would still be there
         val text = slowToParse(9, endless)
-        eventually("no verifier is left from the tests before", 10000)(!server2.hasChildProcess)
+        eventually("no verifier is left from the tests before", 10000)(!server2.runsSolver)
         val parseTime = parseTimeOf(ide2, "stopped while parsed", text)
         val file = project("stopped while parsed", text)
         open(ide2, file)
@@ -419,7 +419,7 @@ class LspBlackBoxTests extends BlackBoxSuite {
         // with three pool threads the answer comes only when the parser has returned
         ide2.stop(file, timeoutMs = 60000) shouldBe Some(true)
         Thread.sleep(parseTime * 3 / 2 + 2000) // the parse has ended by now
-        server2.hasChildProcess shouldBe false
+        server2.runsSolver shouldBe false
         ide2.awaitQuiet()
         ide2.events(from).collect { case s: StateChange if s.isResult => s } shouldBe empty
       }

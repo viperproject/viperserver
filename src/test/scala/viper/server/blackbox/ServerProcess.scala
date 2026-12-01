@@ -12,6 +12,7 @@ import java.util.concurrent.TimeUnit
 
 import scala.collection.mutable.ArrayBuffer
 import scala.io.Source
+import scala.jdk.CollectionConverters._
 import scala.util.matching.Regex
 
 /** A ViperServer that runs in a process of its own, started the way a user starts it: the main
@@ -86,10 +87,15 @@ final class ServerProcess private(val process: Process, val options: Seq[String]
 
   def isAlive: Boolean = process.isAlive
 
-  /** Whether a verifier runs in this server. Silicon and Carbon run their solver as a child
-    * process for as long as they verify, and a server has no other child process.
+  /** Whether a verifier runs in this server: Silicon runs Z3 and Carbon runs Boogie as a child
+    * process for as long as they verify. The processes are told by their names, because on
+    * Windows a server has another child process, the host of its console.
     */
-  def hasChildProcess: Boolean = process.descendants().findAny().isPresent
+  def runsSolver: Boolean =
+    process.descendants().iterator().asScala
+      .flatMap(child => child.info().command().map[Option[String]](Some(_)).orElse(None))
+      .map(command => new File(command).getName.toLowerCase)
+      .exists(name => name.startsWith("z3") || name.startsWith("boogie"))
 
   /** The names of the threads of the server's JVM, as `jcmd` of the JDK lists them. */
   def threadNames: Seq[String] = {
