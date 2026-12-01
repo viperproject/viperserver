@@ -38,12 +38,12 @@ class ViperServerService(config: ViperConfig)(override implicit val executor: Ve
   }
 
   /** Books a verification of the program that `program` yields, e.g. the one that a parse
-    * constructs (see `Job.programOf`). The verification reports to `listener`, and a cancel
-    * frees its slot at once. None if the server is busy.
+    * constructs (see `Job.programOf`). The verification reports to `listener`. None if the server
+    * is busy.
     */
   def verifyAst(program: Future[Option[Program]], file: String, backend: ViperBackendConfig, listener: JobListener[Unit],
                 localLogger: Option[Logger] = None): Option[Job[Unit]] =
-    verify(file, backend, program, listener, localLogger, freeSlotOnCancel = true)
+    verify(file, backend, program, listener, localLogger)
 
   def reformatFile(file: String, localLogger: Option[Logger] = None): Option[String] = {
     val logger = combineLoggers(localLogger)

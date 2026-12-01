@@ -159,7 +159,7 @@ abstract class ViperCoreServer(val config: ViperConfig)(implicit val executor: V
     require(config != null)
     val logger = combineLoggers(localLogger)
     val task = new AstWorker(file, backend_config.toList, logger, config, loader)(executor)
-    val job = jobEngine.submit(JobKind.Ast, task, listener, freeSlotOnCancel = false)
+    val job = jobEngine.submit(JobKind.Ast, task, listener)
     job match {
       case Some(j) => logger.info(s"AST process #${j.id} has successfully started.")
       case None => logger.error(s"Could not start AST process. " +
@@ -171,17 +171,13 @@ abstract class ViperCoreServer(val config: ViperConfig)(implicit val executor: V
   /** Verifies `program` with the given backend. The job starts at once and reports to `listener`.
     * Returns None if as many verification jobs are active as `--maximumActiveJobs` allows; throws
     * like `requestAst`.
-    *
-    * @param freeSlotOnCancel whether a cancel of the job frees its slot at once instead of when
-    *                         the backend's teardown has finished; a job that takes the slot can
-    *                         then run while the cancelled one is still tearing down
     */
   def verify(programId: String, backend_config: ViperBackendConfig, program: Program, listener: JobListener[Unit],
-             localLogger: Option[Logger], freeSlotOnCancel: Boolean): Option[Job[Unit]] = {
+             localLogger: Option[Logger]): Option[Job[Unit]] = {
     require(program != null && backend_config != null)
     val logger = combineLoggers(localLogger)
     val task = new VerificationWorker(backend_config.toList, programId, program, logger, config)(executor)
-    logged(jobEngine.submit(JobKind.Verification, task, listener, freeSlotOnCancel), logger)
+    logged(jobEngine.submit(JobKind.Verification, task, listener), logger)
   }
 
   /** Verifies the program that `program` yields, e.g. the one that an AST job constructs (see
@@ -191,12 +187,12 @@ abstract class ViperCoreServer(val config: ViperConfig)(implicit val executor: V
     * `Cancelled` if `program` is the result of a job that was cancelled.
     */
   def verify(programId: String, backend_config: ViperBackendConfig, program: Future[Option[Program]], listener: JobListener[Unit],
-             localLogger: Option[Logger], freeSlotOnCancel: Boolean): Option[Job[Unit]] = {
+             localLogger: Option[Logger]): Option[Job[Unit]] = {
     require(program != null && backend_config != null)
     val logger = combineLoggers(localLogger)
     val args = backend_config.toList
     val mkTask = (p: Program) => new VerificationWorker(args, programId, p, logger, config)(executor)
-    logged(jobEngine.submitWaiting(JobKind.Verification, program, mkTask, (), listener, freeSlotOnCancel), logger)
+    logged(jobEngine.submitWaiting(JobKind.Verification, program, mkTask, (), listener), logger)
   }
 
   private def logged(job: Option[Job[Unit]], logger: Logger): Option[Job[Unit]] = {

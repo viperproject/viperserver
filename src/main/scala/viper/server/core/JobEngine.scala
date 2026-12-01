@@ -48,7 +48,7 @@ private[server] final class JobEngine(val maxActiveJobs: Int,
   // all guarded by `lock`:
   private val active = Array(0, 0)
   private val nextId = Array(0, 0)
-  /** every job whose task may still be running, which can be longer than it counts */
+  /** every job that counts: from its submission until its task has returned, or will never run */
   private val onRecord = mutable.LinkedHashSet[EngineJob[_]]()
   private var stopping: Option[Future[List[String]]] = None
 
@@ -57,9 +57,8 @@ private[server] final class JobEngine(val maxActiveJobs: Int,
   /** Submits a job whose task exists. None if the limit is reached. Throws if the engine has been
     * stopped or the job cannot be started; nothing is left behind then and the listener is not called.
     */
-  def submit[R](kind: JobKind, task: MessageStreamingTask[R], listener: JobListener[R],
-                freeSlotOnCancel: Boolean): Option[Job[R]] =
-    admit[R](kind, listener, freeSlotOnCancel).map { job =>
+  def submit[R](kind: JobKind, task: MessageStreamingTask[R], listener: JobListener[R]): Option[Job[R]] =
+    admit[R](kind, listener).map { job =>
       job.startNow(task)
       job
     }
@@ -69,15 +68,15 @@ private[server] final class JobEngine(val maxActiveJobs: Int,
     * yields nothing, the job ends as `Completed(empty)` without having reported anything.
     */
   def submitWaiting[I, R](kind: JobKind, input: Future[Option[I]], mkTask: I => MessageStreamingTask[R], empty: R,
-                          listener: JobListener[R], freeSlotOnCancel: Boolean): Option[Job[R]] =
-    admit[R](kind, listener, freeSlotOnCancel).map { job =>
+                          listener: JobListener[R]): Option[Job[R]] =
+    admit[R](kind, listener).map { job =>
       // not on the job pool: there the reaction would wait behind the running jobs, and it would
       // be lost once the pool has been shut down
       input.onComplete(result => job.inputArrived(result, mkTask, empty))(ExecutionContext.parasitic)
       job
     }
 
-  private def admit[R](kind: JobKind, listener: JobListener[R], freeSlotOnCancel: Boolean): Option[EngineJob[R]] = {
+  private def admit[R](kind: JobKind, listener: JobListener[R]): Option[EngineJob[R]] = {
     val admitted = lock.synchronized {
       if (stopping.isDefined) throw new IllegalStateException("Instance of ViperCoreServer already stopped")
       if (active(kind.index) >= maxActiveJobs) {
@@ -86,7 +85,7 @@ private[server] final class JobEngine(val maxActiveJobs: Int,
         active(kind.index) += 1
         val id = nextId(kind.index)
         nextId(kind.index) += 1
-        val job = new EngineJob[R](this, kind, id, listener, freeSlotOnCancel)
+        val job = new EngineJob[R](this, kind, id, listener)
         onRecord += job
         Some(job)
       }
@@ -110,18 +109,9 @@ private[server] final class JobEngine(val maxActiveJobs: Int,
   private[server] def warn(what: String): Unit =
     try logWarning(what) catch { case NonFatal(_) => }
 
-  /** the job no longer counts */
-  private[server] def freeSlot(job: EngineJob[_]): Unit = lock.synchronized {
-    if (job.holdsSlot) {
-      job.holdsSlot = false
-      active(job.kind.index) -= 1
-    }
-  }
-
-  /** the job's task has returned, or will never run */
+  /** the job's task has returned, or will never run: the job no longer counts */
   private[server] def release(job: EngineJob[_]): Unit = lock.synchronized {
-    freeSlot(job)
-    onRecord -= job
+    if (onRecord.remove(job)) active(job.kind.index) -= 1
   }
 
   /** Cancels every job and refuses new ones from now on. The future never fails. It completes when
@@ -197,13 +187,10 @@ private[server] object EngineJob {
 }
 
 private[server] final class EngineJob[R](engine: JobEngine, val kind: JobKind, val id: Int,
-                                         listener: JobListener[R], freeSlotOnCancel: Boolean) extends Job[R] {
+                                         listener: JobListener[R]) extends Job[R] {
   import EngineJob._
 
   val name: String = s"${kind.tag}_id_$id"
-
-  /** guarded by the engine's lock */
-  private[server] var holdsSlot: Boolean = true
 
   private val lock = new Object
   // all guarded by `lock`:
@@ -317,7 +304,6 @@ private[server] final class EngineJob[R](engine: JobEngine, val kind: JobKind, v
       }
     }
     neverRuns.foreach { never =>
-      if (freeSlotOnCancel) engine.freeSlot(this)
       if (never) {
         // a job that never runs has no thread of its own to report its end
         end(JobOutcome.Cancelled)

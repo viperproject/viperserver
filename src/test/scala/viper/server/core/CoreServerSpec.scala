@@ -459,7 +459,7 @@ class CoreServerSpec extends AnyWordSpec with Matchers {
       coordinator.setClient(new MockClient())
       val fileManager = FileManager(Paths.get(file).toAbsolutePath.toUri.toString, coordinator, None)
       val relay = fileManager.relay(Some("carbon"))
-      val verification = core.verify(file, CarbonConfig(List()), getAstByFileName(file), relay, None, freeSlotOnCancel = false).get
+      val verification = core.verify(file, CarbonConfig(List()), getAstByFileName(file), relay, None).get
       verification.done
         .map(_ => relay.reportedErrors.toSeq.map(_._1))
         .map(actualErrors => {

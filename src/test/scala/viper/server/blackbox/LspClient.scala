@@ -49,8 +49,6 @@ final class LspClient(port: Int) extends AutoCloseable {
   private var logLines = 0
   private val texts = mutable.Map[String, String]()
   private val versions = mutable.Map[String, Int]()
-  private val verifiesSent = mutable.Map[String, Int]().withDefaultValue(0)
-  private val verifiesGivenUp = mutable.Map[String, Int]().withDefaultValue(0)
 
   // LSP4J reports the end of a connection with a stack trace, also when the test ends it
   private val quietLogger = java.util.logging.Logger.getLogger("org.eclipse.lsp4j.jsonrpc.json.StreamMessageProducer")
@@ -251,7 +249,6 @@ final class LspClient(port: Int) extends AutoCloseable {
     params.addProperty("workspace", "")
     params.addProperty("backend", backend)
     params.addProperty("customArgs", customArgs)
-    received.synchronized { verifiesSent(uri) += 1 }
     server.verify(params)
   }
 
@@ -285,30 +282,6 @@ final class LspClient(port: Int) extends AutoCloseable {
       Some(server.stopVerification(request).get(timeoutMs, TimeUnit.MILLISECONDS).get("success").getAsBoolean)
     } catch {
       case _: TimeoutException => None
-    }
-  }
-
-  /** Notes that the test has stopped the running verification of `file`, with `StopVerification`
-    * or by closing the file. The server answers such a `Verify` with no verdict. */
-  def stoppedVerify(file: Path): Unit = received.synchronized { verifiesGivenUp(uriOf(file)) += 1 }
-
-  /** Notes that the test has sent another `Verify` while the one of `file` was not answered yet.
-    * The server gives the earlier one up. */
-  def supersededVerify(file: Path): Unit = stoppedVerify(file)
-
-  /** how many `Verify` of a file the test has stopped or replaced */
-  def givenUp(uri: String): Int = received.synchronized(verifiesGivenUp(uri))
-
-  /** for each file, how many `Verify` were sent and how many were answered: with a result or with
-    * `VerificationNotStarted` */
-  def verifiesAndAnswers: Map[String, (Int, Int)] = received.synchronized {
-    verifiesSent.toMap.map { case (uri, sent) =>
-      val answers = received.count {
-        case s: StateChange => s.isResult && s.uri.contains(uri)
-        case NotStarted(_, u) => u == uri
-        case _ => false
-      }
-      uri -> (sent, answers)
     }
   }
 

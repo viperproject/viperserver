@@ -63,7 +63,7 @@ class CoreServerJobTests extends AnyWordSpec with Matchers {
   private def parseAndVerify(server: ViperCoreServer, file: String, parseListener: Collector[Option[Program]],
                              listener: Collector[Unit], backend: SiliconConfig = silicon): (Job[Option[Program]], Job[Unit]) = {
     val parse = server.requestAst(file, backend, parseListener, None, None).get
-    val verification = server.verify(file, backend, Job.programOf(parse), listener, None, freeSlotOnCancel = false).get
+    val verification = server.verify(file, backend, Job.programOf(parse), listener, None).get
     (parse, verification)
   }
 
@@ -95,7 +95,7 @@ class CoreServerJobTests extends AnyWordSpec with Matchers {
       val parse = server.requestAst(correctFile, silicon, new Collector[Option[Program]], None, None).get
       val program = await(parse.finished).asInstanceOf[Completed[Option[Program]]].result.get
       val listener = new Collector[Unit]
-      val verification = server.verify(correctFile, silicon, program, listener, None, freeSlotOnCancel = false).get
+      val verification = server.verify(correctFile, silicon, program, listener, None).get
       await(verification.done) shouldBe Completed(())
       listener.messages.last shouldBe an[OverallSuccessMessage]
     }

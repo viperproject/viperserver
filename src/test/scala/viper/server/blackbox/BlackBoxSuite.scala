@@ -8,7 +8,6 @@ package viper.server.blackbox
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
-import java.util.concurrent.atomic.AtomicInteger
 
 import org.scalatest.{Assertion, BeforeAndAfterAll}
 import org.scalatest.matchers.should.Matchers
@@ -25,7 +24,6 @@ trait BlackBoxSuite extends AnyWordSpec with Matchers with BeforeAndAfterAll {
   /** the suite's own directory. It is the real path, because a server may name a file by it. */
   protected var dir: Path = _
   private var servers = Vector[ServerProcess]()
-  private val counter = new AtomicInteger()
 
   override def beforeAll(): Unit = {
     dir = Files.createTempDirectory("viperserver-blackbox-tests").toRealPath()
@@ -53,12 +51,25 @@ trait BlackBoxSuite extends AnyWordSpec with Matchers with BeforeAndAfterAll {
     Files.write(file, content.getBytes(UTF_8))
   }
 
-  /** a path in the suite's directory that nothing else uses; the file is not created */
-  protected def newFile(kind: String): Path = dir.resolve(s"$kind-${counter.incrementAndGet()}")
-
   protected def quoted(path: Path): String = "\"" + path + "\""
 
-  protected def journalOf(journal: Path): Seq[String] = ScriptedBackend.readJournal(journal)
+  /** A program with a method `slow` whose verification takes practically forever, whatever the
+    * SMT solver does: Silicon explores both branches of every `if`, which gives the method 2^30
+    * paths. The method `quick` is verified at once, so its result says that the backend runs.
+    */
+  protected val endless: String =
+    "method quick(x: Int) returns (y: Int)\n  ensures y == x\n{\n  y := x\n}\n\n" +
+      s"method slow(${(0 until 30).map(i => s"b$i: Bool").mkString(", ")})\n{\n  var x: Int := 0\n" +
+      (0 until 30).map(i => s"  if (b$i) { x := x + 1 } else { x := x - 1 }\n").mkString +
+      "  assert -30 <= x && x <= 30\n}\n"
+
+  /** A text whose parse takes seconds, followed by `rest`: every macro uses the one before it
+    * twice, and the parser needs about 3.5 times as long for every level more. On the machine
+    * this was written on, 9 levels take 3 s and 10 levels take 10 s.
+    */
+  protected def slowToParse(levels: Int, rest: String): String =
+    "define e0(x) (x + 1)\n" + (1 to levels).map(i => s"define e$i(x) (e${i - 1}(x) + e${i - 1}(x))\n").mkString +
+      s"method expanded(a: Int) returns (b: Int)\n{\n  b := e$levels(a)\n}\n\n" + rest
 
   protected def eventually(what: String, timeoutMs: Long = 20000)(condition: => Boolean): Unit = {
     val deadline = System.currentTimeMillis() + timeoutMs

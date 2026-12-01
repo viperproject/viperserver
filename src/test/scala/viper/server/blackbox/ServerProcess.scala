@@ -18,7 +18,7 @@ import scala.util.matching.Regex
   * output, its exit code and the port it listens on.
   *
   * The process is started from the class path of the running test JVM, so that it runs the code
-  * under test and finds the classes of the test sources, e.g. [[ScriptedBackend]].
+  * under test.
   */
 final class ServerProcess private(val process: Process, val options: Seq[String]) {
 
