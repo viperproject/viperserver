@@ -12,7 +12,7 @@ import ch.qos.logback.classic.Logger
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 import org.slf4j.LoggerFactory
-import viper.server.core.{DefaultVerificationExecutionContext, JobRun, VerificationExecutionContext}
+import viper.server.core.{DefaultVerificationExecutionContext, VerificationExecutionContext}
 
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, FutureTask, TimeUnit}
 import scala.concurrent.duration._
@@ -229,7 +229,7 @@ class HoldingExecutionContext(actorSystemName: String, threadPoolSize: Int)
   def heldTasks: Int = held.size()
 
   override def execute(runnable: Runnable): Unit = runnable match {
-    case _: FutureTask[_] | _: JobRun if holdTasks => held.add(runnable)
+    case _: FutureTask[_] if holdTasks => held.add(runnable)
     case _ => super.execute(runnable)
   }
 

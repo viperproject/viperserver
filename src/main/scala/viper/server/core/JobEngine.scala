@@ -179,11 +179,6 @@ private[server] object JobEngine {
     CompletableFuture.delayedExecutor(delay.toNanos, TimeUnit.NANOSECONDS).execute(() => body)
 }
 
-/** what the engine hands to the job pool: the task of one job with the engine's bookkeeping around it */
-private[server] final class JobRun(body: () => Unit) extends Runnable {
-  override def run(): Unit = body()
-}
-
 private[server] object EngineJob {
   sealed trait Phase
   /** the task cannot be made yet */
@@ -259,7 +254,7 @@ private[server] final class EngineJob[R](engine: JobEngine, val kind: JobKind, v
 
   private def start(task: MessageStreamingTask[R]): Unit = {
     task.setSink(report)
-    engine.runOnPool(new JobRun(() => run(task)))
+    engine.runOnPool(() => run(task))
   }
 
   /** false, and nothing changes, if the job is not in phase `from` */

@@ -186,7 +186,7 @@ trait VerificationManager extends ManagesLeaf {
         // the parser takes no notice of the cancel, and the wait for it is limited, as it always was
         val parseReturned = Promise[Unit]()
         run.parse.job.finished.onComplete(_ => parseReturned.trySuccess(()))
-        JobEngine.after(coordinator.server.cancelLimit)(parseReturned.trySuccess(()))
+        JobEngine.after(JobEngine.defaultLimit)(parseReturned.trySuccess(()))
         futureCancel = Some(parseReturned.future)
         handler.clearWaitingOn()
         parseReturned.future

@@ -13,7 +13,7 @@ import org.scalatest.wordspec.AnyWordSpec
 import org.slf4j.LoggerFactory
 import viper.server.ViperConfig
 import viper.server.core.JobOutcome.{Cancelled, Completed, Failed}
-import viper.server.vsi.{ComputingTask, DefaultVerificationServerStart, Envelope, HoldingExecutionContext, MessageStreamingTask, ParallelReportingTask, ProbeEnvelope, RawTask, ScriptedTask, TeardownTask}
+import viper.server.vsi.{ComputingTask, DefaultVerificationServerStart, Envelope, MessageStreamingTask, ParallelReportingTask, ProbeEnvelope, RawTask, ScriptedTask, TeardownTask}
 import viper.silver.reporter.{ConfigurationConfirmation, Message}
 
 import java.io.File
@@ -27,11 +27,8 @@ import scala.util.control.NonFatal
 
 /** A `ViperCoreServer` whose jobs run the scripted tasks of `JobLifecycleTests` instead of real
   * backends. These tasks report strings.
-  *
-  * @param cancelWarningAfter how long the task of a cancelled job may take to return before that is logged
   */
-class TestJobServer(maxActiveJobs: Int = 3, cancelWarningAfter: FiniteDuration = JobEngine.defaultLimit)
-                   (implicit context: VerificationExecutionContext)
+class TestJobServer(maxActiveJobs: Int = 3)(implicit context: VerificationExecutionContext)
   extends ViperCoreServer(new ViperConfig(Seq("--maximumActiveJobs", maxActiveJobs.toString, "--logFile", TestJobServer.logFile)))(context)
     with DefaultVerificationServerStart {
 
@@ -41,14 +38,6 @@ class TestJobServer(maxActiveJobs: Int = 3, cancelWarningAfter: FiniteDuration =
     case ProbeEnvelope(s) => ConfigurationConfirmation(s)
     case other => super.unpack(other)
   }
-
-  /** what was logged about listeners that threw */
-  val loggedJobFailures = new ConcurrentLinkedQueue[(String, Throwable)]()
-  override private[server] def logJobError(what: String, cause: Throwable): Unit = loggedJobFailures.add((what, cause))
-  /** what was logged about cancelled jobs whose tasks did not return */
-  val loggedJobWarnings = new ConcurrentLinkedQueue[String]()
-  override private[server] def logJobWarning(what: String): Unit = loggedJobWarnings.add(what)
-  override private[server] def cancelLimit: FiniteDuration = cancelWarningAfter
 
   def submitAst(task: MessageStreamingTask[Option[String]], listener: JobListener[Option[String]]): Option[Job[Option[String]]] =
     jobEngine.submit(JobKind.Ast, task, listener, freeSlotOnCancel = false)
@@ -161,24 +150,22 @@ class JobEngineTests extends AnyWordSpec with Matchers {
   private def withServer(maxActiveJobs: Int = 3, poolSize: Int = 4)(test: TestJobServer => Unit): Unit =
     withServerAndPool(maxActiveJobs, poolSize)((server, _) => test(server))
 
-  private def withServerAndPool(maxActiveJobs: Int = 3, poolSize: Int = 4)(test: (TestJobServer, HoldingExecutionContext) => Unit): Unit =
+  private def withServerAndPool(maxActiveJobs: Int = 3, poolSize: Int)(test: (TestJobServer, VerificationExecutionContext) => Unit): Unit =
     withPool(poolSize) { context =>
       val server = new TestJobServer(maxActiveJobs)(context)
       await(server.start())
       try {
         test(server, context)
       } finally {
-        context.releaseTasks()
         if (server.isRunning) Try(await(server.stop()))
       }
     }
 
-  private def withPool(poolSize: Int = 4)(test: HoldingExecutionContext => Unit): Unit = {
-    val context = new HoldingExecutionContext(actorSystemName = "JobEngineTests", threadPoolSize = poolSize)
+  private def withPool(poolSize: Int = 4)(test: VerificationExecutionContext => Unit): Unit = {
+    val context = new DefaultVerificationExecutionContext(actorSystemName = "JobEngineTests", threadPoolSize = Some(poolSize))
     try {
       test(context)
     } finally {
-      context.releaseTasks()
       try {
         context.terminate(10000)
       } catch {
@@ -200,6 +187,23 @@ class JobEngineTests extends AnyWordSpec with Matchers {
     assert(x != null && y != null, "the two calls did not both return")
     (x, y)
   }
+
+  /** Takes a thread of `pool` until the returned latch is counted down. When the pool has only
+    * this one thread, a task that is handed to it meanwhile waits.
+    */
+  private def occupy(pool: VerificationExecutionContext): CountDownLatch = {
+    val running = new CountDownLatch(1)
+    val free = new CountDownLatch(1)
+    pool.execute(() => { running.countDown(); free.await() })
+    awaitLatch(running)
+    free
+  }
+
+  /** an engine without a server around it, for the tests of what an engine logs */
+  private def engineOn(pool: VerificationExecutionContext, logError: (String, Throwable) => Unit = (_, _) => (),
+                       logWarning: String => Unit = _ => (), cancelLimit: FiniteDuration = JobEngine.defaultLimit): JobEngine =
+    new JobEngine(3, runnable => pool.execute(runnable), e => ConfigurationConfirmation(e.asInstanceOf[ProbeEnvelope].s),
+      logError, logWarning, cancelLimit)
 
   /** reports `before` and then waits until it is interrupted */
   private def blockedTask(): ScriptedTask[Unit] = new ScriptedTask[Unit](Seq("before", "after"), (), blockAfter = Some(1))
@@ -357,20 +361,22 @@ class JobEngineTests extends AnyWordSpec with Matchers {
       listener.messages shouldBe List("before")
     }
 
-    "end as cancelled when it is cancelled before its task got a thread, and never run that task" in withServerAndPool() { (server, pool) =>
-      pool.holdTasks = true
+    "end as cancelled when it is cancelled before its task got a thread, and never run that task" in withServerAndPool(poolSize = 1) { (server, pool) =>
+      val free = occupy(pool)
       val task = new ScriptedTask[Unit](Seq("never reported"), ())
-      val listener = new Recorder[Unit]
-      val job = server.submitVerification(task, listener).get
-      eventually(pool.heldTasks == 1) // the task has been handed to the pool, which has no thread for it
+      try {
+        val listener = new Recorder[Unit]
+        // the task is handed to the pool, which has no thread for it:
+        val job = server.submitVerification(task, listener).get
 
-      job.cancel() shouldBe true
-      await(job.done) shouldBe Cancelled
-      listener.messages shouldBe Nil
-      listener.outcomes.asScala.toList shouldBe List(Cancelled)
-      server.countedVerificationJobs shouldBe 0
-
-      pool.releaseTasks() // only now the pool gets to the task
+        job.cancel() shouldBe true
+        await(job.done) shouldBe Cancelled
+        listener.messages shouldBe Nil
+        listener.outcomes.asScala.toList shouldBe List(Cancelled)
+        server.countedVerificationJobs shouldBe 0
+      } finally {
+        free.countDown() // only now the pool gets to the task
+      }
       assert(!task.started.await(500, TimeUnit.MILLISECONDS), "the task ran although its job had been cancelled")
     }
 
@@ -824,37 +830,39 @@ class JobEngineTests extends AnyWordSpec with Matchers {
   "A cancelled job whose task does not return" should {
 
     "be logged once when the limit has passed, and a cancelled job whose task returns in time not at all" in withPool() { context =>
-      val server = new TestJobServer(cancelWarningAfter = 300.millis)(context)
-      await(server.start())
+      val warnings = new ConcurrentLinkedQueue[String]()
+      val engine = engineOn(context, logWarning = what => warnings.add(what), cancelLimit = 300.millis)
       val stuck = new TeardownTask
       val prompt = blockedTask()
-      val stuckJob = server.submitVerification(stuck, new Recorder[Unit]).get
-      val promptJob = server.submitVerification(prompt, new Recorder[Unit]).get
+      val stuckJob = engine.submit(JobKind.Verification, stuck, new Recorder[Unit], freeSlotOnCancel = false).get
+      val promptJob = engine.submit(JobKind.Verification, prompt, new Recorder[Unit], freeSlotOnCancel = false).get
       awaitLatch(stuck.started)
       awaitLatch(prompt.started)
       try {
         stuckJob.cancel() shouldBe true
         promptJob.cancel() shouldBe true
-        server.loggedJobWarnings shouldBe empty
+        warnings shouldBe empty
         await(promptJob.done) shouldBe Cancelled
-        eventually(!server.loggedJobWarnings.isEmpty)
+        eventually(!warnings.isEmpty)
         Thread.sleep(500)
-        server.loggedJobWarnings.asScala.toList shouldBe
+        warnings.asScala.toList shouldBe
           List("ver_id_0 was cancelled 300 milliseconds ago and its task has not returned. It keeps its thread of the job pool until it does.")
         // the job is not over:
         assert(!stuckJob.finished.isCompleted)
-        server.countedVerificationJobs shouldBe 1
+        engine.activeJobs(JobKind.Verification) shouldBe 1
       } finally {
         stuck.releaseTeardown.countDown()
       }
       await(stuckJob.done) shouldBe Cancelled
-      await(server.stop()) shouldBe Nil
+      await(engine.stop(JobEngine.defaultLimit)) shouldBe Nil
     }
   }
 
   "A listener" should {
 
-    "get the messages and the end that follow when it throws" in withServer() { server =>
+    "get the messages and the end that follow when it throws, which is logged" in withPool() { context =>
+      val failures = new ConcurrentLinkedQueue[Throwable]()
+      val engine = engineOn(context, logError = (_, cause) => failures.add(cause))
       val listener = new Recorder[Unit]
       listener.onEachMessage = {
         case "m1" => throw new IllegalArgumentException("thrown by a test")
@@ -863,11 +871,11 @@ class JobEngineTests extends AnyWordSpec with Matchers {
         case _ =>
       }
       listener.onEnd = _ => throw new IllegalArgumentException("thrown by a test")
-      val job = server.submitVerification(new ScriptedTask[Unit](Seq("m1", "m2", "m3", "m4"), ()), listener).get
+      val job = engine.submit(JobKind.Verification, new ScriptedTask[Unit](Seq("m1", "m2", "m3", "m4"), ()), listener, freeSlotOnCancel = false).get
       await(job.done) shouldBe Completed(())
       listener.messages shouldBe List("m1", "m2", "m3", "m4")
       listener.outcomes.asScala.toList shouldBe List(Completed(()))
-      server.loggedJobFailures.asScala.toList.map(_._2.getClass.getSimpleName) shouldBe
+      failures.asScala.toList.map(_.getClass.getSimpleName) shouldBe
         List("IllegalArgumentException", "NotImplementedError", "AssertionError", "IllegalArgumentException")
     }
 
@@ -952,17 +960,22 @@ class JobEngineTests extends AnyWordSpec with Matchers {
       }
     }
 
-    "end a waiting verification and its AST job, which has not started, as cancelled" in withServerAndPool() { (server, pool) =>
-      pool.holdTasks = true
+    "end a waiting verification and its AST job, which has not started, as cancelled" in withServerAndPool(poolSize = 1) { (server, pool) =>
+      val free = occupy(pool)
       val astTask = new ScriptedTask[Option[String]](Seq("a1"), Some("program"))
-      val ast = server.submitAst(astTask, new Recorder[Option[String]]).get
-      val ver = server.submitVerificationOf(Job.programOf(ast), _ => new ScriptedTask[Unit](Seq("v1"), ()), new Recorder[Unit]).get
-      eventually(pool.heldTasks == 1)
+      val stopped = try {
+        // the pool has no thread for the task of the AST job:
+        val ast = server.submitAst(astTask, new Recorder[Option[String]]).get
+        val ver = server.submitVerificationOf(Job.programOf(ast), _ => new ScriptedTask[Unit](Seq("v1"), ()), new Recorder[Unit]).get
 
-      await(server.stop()) shouldBe Nil
-      await(ast.done) shouldBe Cancelled
-      await(ver.done) shouldBe Cancelled
-      pool.releaseTasks()
+        val stopped = server.stop()
+        await(ast.done) shouldBe Cancelled
+        await(ver.done) shouldBe Cancelled
+        stopped
+      } finally {
+        free.countDown()
+      }
+      await(stopped) shouldBe Nil
       assert(!astTask.started.await(300, TimeUnit.MILLISECONDS))
     }
 
@@ -1054,7 +1067,7 @@ class JobEngineTests extends AnyWordSpec with Matchers {
   */
 object FatalListenerMain {
   def main(args: Array[String]): Unit = {
-    val context = new HoldingExecutionContext(actorSystemName = "FatalListenerMain", threadPoolSize = 2)
+    val context = new DefaultVerificationExecutionContext(actorSystemName = "FatalListenerMain", threadPoolSize = Some(2))
     val server = new TestJobServer()(context)
     Await.result(server.start(), 30.seconds)
     val listener = new Recorder[Unit]

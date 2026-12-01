@@ -19,9 +19,6 @@ import scala.jdk.CollectionConverters._
 /** What the suites share that test a ViperServer from the outside: a directory for their files,
   * the server processes they start, and the marker for tests of behaviour that the server
   * does not have yet.
-  *
-  * With the environment variable `VIPERSERVER_TEST_VERBOSE` set, a suite prints why each pending
-  * test is still pending and what its servers wrote, and it keeps its files.
   */
 trait BlackBoxSuite extends AnyWordSpec with Matchers with BeforeAndAfterAll {
 
@@ -30,21 +27,13 @@ trait BlackBoxSuite extends AnyWordSpec with Matchers with BeforeAndAfterAll {
   private var servers = Vector[ServerProcess]()
   private val counter = new AtomicInteger()
 
-  protected val verbose: Boolean = sys.env.contains("VIPERSERVER_TEST_VERBOSE")
-
   override def beforeAll(): Unit = {
     dir = Files.createTempDirectory("viperserver-blackbox-tests").toRealPath()
   }
 
   override def afterAll(): Unit = {
-    val output = servers.map(_.output)
     servers.foreach(_.destroy())
-    if (verbose) {
-      servers.zip(output).foreach { case (server, lines) =>
-        println(s"---- output of the server started with `${server.options.mkString(" ")}`\n${lines.mkString("\n")}")
-      }
-      println(s"---- the suite's files are in $dir")
-    } else if (dir != null) {
+    if (dir != null) {
       // as far as possible: on Windows a file that a process is just letting go of cannot be deleted
       Files.walk(dir).iterator().asScala.toSeq.reverse.foreach(p => try Files.deleteIfExists(p) catch { case _: java.io.IOException => })
     }
@@ -83,11 +72,5 @@ trait BlackBoxSuite extends AnyWordSpec with Matchers with BeforeAndAfterAll {
     * wanted behaviour and is run: while it fails, the test is reported as pending, and once it
     * passes, the test fails with the request to remove this marker.
     */
-  protected def wantedButNotYet(body: => Unit): Assertion = pendingUntilFixed {
-    try body catch {
-      case e: Throwable if verbose =>
-        println(s"    still pending because: ${e.toString.linesIterator.take(3).mkString(" | ").take(600)}")
-        throw e
-    }
-  }
+  protected def wantedButNotYet(body: => Unit): Assertion = pendingUntilFixed(body)
 }

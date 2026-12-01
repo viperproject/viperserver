@@ -142,17 +142,10 @@ abstract class ViperCoreServer(val config: ViperConfig)(implicit val executor: V
     }
     if (engine == null) {
       engine = new JobEngine(config.maximumActiveJobs(), runnable => executor.execute(runnable), (e: Envelope) => unpack(e),
-        logJobError, logJobWarning, cancelLimit)
+        (what, cause) => globalLogger.error(what, cause), what => globalLogger.warn(what))
     }
     engine
   }
-
-  /** where a listener that throws is logged */
-  private[server] def logJobError(what: String, cause: Throwable): Unit = globalLogger.error(what, cause)
-  /** where a cancelled job is logged whose task does not return */
-  private[server] def logJobWarning(what: String): Unit = globalLogger.warn(what)
-  /** how long the task of a cancelled job may take to return before that is logged */
-  private[server] def cancelLimit: FiniteDuration = JobEngine.defaultLimit
 
   /** Parses, type-checks and translates `file`. The job starts at once and reports to `listener`.
     * Its result is the program, or None if the file has errors, which are reported as messages.
