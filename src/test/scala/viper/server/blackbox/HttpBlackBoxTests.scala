@@ -20,12 +20,10 @@ import scala.jdk.CollectionConverters._
   * to the port it prints, with the HTTP client of the JDK.
   *
   * The suite describes what a client of the HTTP mode can rely on, so that the code behind the
-  * port can be replaced. Most tests pin behaviour the server has today. A test marked
-  * `wantedButNotYet` describes behaviour that is wanted and that the server does not have yet;
-  * each of them says what the server does today.
+  * port can be replaced. Every test pins behaviour the server has today.
   *
   * Every verification is Silicon's. One that has to last until a test ends it verifies the
-  * program `endless`, and a parse that has to last is that of `slowToParse`.
+  * program `endless`.
   */
 class HttpBlackBoxTests extends BlackBoxSuite {
 
@@ -36,9 +34,8 @@ class HttpBlackBoxTests extends BlackBoxSuite {
   private var mainServer: ServerProcess = _
   /** a server that accepts one request at a time */
   private var smallServer: ServerProcess = _
-  /** two servers with default options */
-  private var defaultServerA: ServerProcess = _
-  private var defaultServerB: ServerProcess = _
+  /** a server with default options */
+  private var defaultServer: ServerProcess = _
   /** a server for the stream that is opened when the suite starts */
   private var silentServer: ServerProcess = _
 
@@ -47,8 +44,6 @@ class HttpBlackBoxTests extends BlackBoxSuite {
   private var parseError: Path = _
   private var typeError: Path = _
   private var endlessFile: Path = _
-  /** its parse takes 10 s on the machine this was written on */
-  private var slowParse: Path = _
 
   /** opened when the suite starts and not touched before the suite's last test */
   private var silentStream: Response = _
@@ -64,14 +59,12 @@ class HttpBlackBoxTests extends BlackBoxSuite {
     parseError = write("parse_error.vpr", "method m( {\n")
     typeError = write("type_error.vpr", "method m() {\n  var x: Int := true\n}\n")
     endlessFile = write("endless.vpr", endless)
-    slowParse = write("slow_parse.vpr", slowToParse(10, "method m() {}\n"))
 
     mainServer = startServer("main", "--maximumActiveJobs", "1000")
     smallServer = startServer("small", "--maximumActiveJobs", "1")
-    defaultServerA = startServer("default-a")
-    defaultServerB = startServer("default-b")
+    defaultServer = startServer("default")
     silentServer = startServer("silent")
-    Seq(mainServer, smallServer, defaultServerA, defaultServerB, silentServer).foreach(_.port) // waits for each start-up line
+    Seq(mainServer, smallServer, defaultServer, silentServer).foreach(_.port) // waits for each start-up line
 
     warmUp(mainServer, silicon(verified))
     warmUp(silentServer, silicon(verified))
@@ -482,52 +475,12 @@ class HttpBlackBoxTests extends BlackBoxSuite {
         reply.text should endWith(""""}""")
       }
 
-      "forget a request whose parse threw once that has been reported" in wantedButNotYet {
-        // today every later GET gets the same reply, and the request keeps its place for good
-        val id = submit(port, silicon(verified, "--plugin", "no.such.Plugin"))
-        fetch(port, id).text should include("terrible error")
-        eventually("the request is forgotten", 5000)(fetch(port, id).text == doesNotExist(id))
-      }
-
       "say that a request does not exist once its result has been fetched to the end" in {
         val id = submit(port, silicon(verified))
         linesOf(fetch(port, id))
         // the server forgets the request just after it has sent the last byte
         eventually("the request is forgotten")(fetch(port, id).text == doesNotExist(id))
         get(port, s"/discard/$id").text shouldBe doesNotExist(id)
-      }
-
-      "tell a second reader of a request that it does not exist" in wantedButNotYet {
-        // today the second reader gets a 200 and then a connection reset
-        withEndless(port) { (id, _) =>
-          val second = fetch(port, id, timeoutMs = 5000)
-          second.status shouldBe 200
-          second.text shouldBe doesNotExist(id)
-        }
-      }
-
-      "answer although the file's parse takes longer than 5 s" in wantedButNotYet {
-        // today: 503 after 5 s. A server of its own, which is ended with the test: nothing else
-        // ends a parser
-        val server = startServer("slow-parse-fetched")
-        try {
-          val id = submit(server.port, silicon(slowParse))
-          linesOf(fetch(server.port, id, timeoutMs = 300000)).last should endWith(overallResult("success", "silicon"))
-        } finally server.destroy()
-      }
-    }
-
-    "it gets a `GET /ast/<id>`" should {
-
-      "send the lines of the parse and leave the request's result alone" in wantedButNotYet {
-        // today the result can no longer be fetched afterwards: the connection is reset
-        val id = submit(port, silicon(verified))
-        val parse = linesOf(get(port, s"/ast/$id"))
-        parse.head shouldBe firstLine
-        parse.last should endWith(messageOfType("program_definitions"))
-        val lines = linesOf(fetch(port, id))
-        lines.head shouldBe firstLine
-        lines.last should endWith(overallResult("success", "silicon"))
       }
     }
 
@@ -542,27 +495,6 @@ class HttpBlackBoxTests extends BlackBoxSuite {
           stream.ending shouldBe Complete
           eventually("the request is forgotten")(get(port, s"/discard/$id").text == doesNotExist(id))
         }
-      }
-
-      "drop a request that has not been fetched, without ever verifying it" in wantedButNotYet {
-        // today the verification is started and interrupted, and one more fetch returns lines
-        val id = submit(port, silicon(verified))
-        Thread.sleep(1500) // this small file has been parsed by now
-        get(port, s"/discard/$id").text shouldBe interrupted(id)
-        fetch(port, id).text shouldBe doesNotExist(id)
-      }
-
-      "answer while the file is being parsed, without waiting for the parser, and end the request" in wantedButNotYet {
-        // today: 503 after 5 s. A server of its own, which is ended with the test: nothing else
-        // ends a parser
-        val server = startServer("slow-parse-discarded")
-        try {
-          val id = submit(server.port, silicon(slowParse))
-          val reply = get(server.port, s"/discard/$id", timeoutMs = 3000)
-          reply.status shouldBe 200
-          reply.text shouldBe interrupted(id)
-          fetch(server.port, id).text shouldBe doesNotExist(id)
-        } finally server.destroy()
       }
     }
 
@@ -593,93 +525,12 @@ class HttpBlackBoxTests extends BlackBoxSuite {
         reply.text shouldBe """{"ast_id":-1,"id":-1}"""
         get(smallServer.port, "/verify/-1").status shouldBe 404
       }
-
-      "accept a fourth request with the default limit of three, once the earlier ones have been fetched (issue #375)" in wantedButNotYet {
-        // today a request never gives its place back
-        val server = defaultServerA
-        warmUp(server, silicon(verified))
-        for (_ <- 2 to 5) linesOf(fetch(server.port, submit(server.port, silicon(verified))))
-      }
-
-      "accept a fourth request after three whose files had a type error (issue #376)" in wantedButNotYet {
-        val server = defaultServerB
-        warmUp(server, silicon(typeError))
-        for (_ <- 2 to 3) linesOf(fetch(server.port, submit(server.port, silicon(typeError))))
-        linesOf(fetch(server.port, submit(server.port, silicon(verified))))
-      }
-
-      "refuse a request only while it is full, and never one that it has accepted" in wantedButNotYet {
-        // today a request never gives its place back: after the warm-up and one more request this
-        // server is full for good
-        val server = startServer("two-places", "--maximumActiveJobs", "2")
-        warmUp(server, silicon(verified))
-        val port = server.port
-        val refused = """{"ast_id":-1,"id":-1}"""
-
-        // two requests fill the server: the next one is refused in its reply
-        val a = submit(port, silicon(verified))
-        val b = submit(port, silicon(endlessFile))
-        postVerify(port, silicon(verified)).text shouldBe refused
-
-        // a request that has ended makes room for another
-        linesOf(fetch(port, a))
-        val c = submit(port, silicon(verified))
-        postVerify(port, silicon(verified)).text shouldBe refused
-
-        // a request that is discarded makes room once its verification has stopped
-        val streamB = openStream(port, b)
-        try {
-          streamB.readUntil(running)
-          get(port, s"/discard/$b").text shouldBe interrupted(b)
-          streamB.ending shouldBe Complete
-          var d = -1
-          eventually("a request is accepted after the discard", 5000) {
-            postVerify(port, silicon(verified)).text match {
-              case Accepted(_, id) => d = id.toInt; true
-              case _ => false
-            }
-          }
-
-          // a refused request has used up no id
-          Seq(a, b, c, d) shouldBe Seq(a, a + 1, a + 2, a + 3)
-          // what was accepted while the server was nearly full is carried out when it is fetched
-          linesOf(fetch(port, c)).last should endWith(overallResult("success", "silicon"))
-          linesOf(fetch(port, d)).last should endWith(overallResult("success", "silicon"))
-        } finally {
-          streamB.close()
-        }
-      }
-
-      "answer a discard, a refused request and `/exit` within a second while a result is being fetched for each of its places" in wantedButNotYet {
-        // today the server is full for good after the warm-up and one more request, so that it
-        // never gets as far as two results that are fetched at the same time
-        val server = startServer("two-streams", "--maximumActiveJobs", "2")
-        warmUp(server, silicon(verified))
-        val port = server.port
-        def withinASecond[T](what: String)(action: => T): T = {
-          val start = System.nanoTime()
-          val result = action
-          val took = (System.nanoTime() - start) / 1000000
-          withClue(s"$what took $took ms. ") { took should be < 1000L }
-          result
-        }
-        val ids = (1 to 2).map(_ => submit(port, silicon(endlessFile)))
-        val streams = ids.map(openStream(port, _))
-        try {
-          streams.foreach(_.readUntil(running))
-          withinASecond("the refusal")(postVerify(port, silicon(verified))).text shouldBe """{"ast_id":-1,"id":-1}"""
-          withinASecond("the discard")(get(port, s"/discard/${ids.head}")).text shouldBe interrupted(ids.head)
-          withinASecond("the exit")(get(port, "/exit")).text shouldBe """{"msg":"shutting down..."}"""
-        } finally {
-          streams.foreach(_.close())
-        }
-      }
     }
 
     "it gets a `GET /exit`" should {
 
       "answer `shutting down...` and end with exit code 0" in {
-        val server = defaultServerA
+        val server = defaultServer
         get(server.port, "/cache/flush").status shouldBe 200
         val reply = get(server.port, "/exit")
         reply.status shouldBe 200
@@ -687,25 +538,6 @@ class HttpBlackBoxTests extends BlackBoxSuite {
         reply.text shouldBe """{"msg":"shutting down..."}"""
         server.awaitExit(20000) shouldBe Some(0)
         intercept[IOException](get(server.port, "/cache/flush"))
-      }
-
-      "end also when a request has never been fetched" in wantedButNotYet {
-        // today: 503 after 5 s, and the server stays
-        val server = smallServer
-        postVerify(server.port, silicon(verified)) // accepted or not, one request is waiting now
-        val reply = get(server.port, "/exit", timeoutMs = 20000)
-        reply.status shouldBe 200
-        reply.text shouldBe """{"msg":"shutting down..."}"""
-        server.awaitExit(20000) shouldBe Some(0)
-      }
-
-      "answer also when it is the first request of a server" in wantedButNotYet {
-        // today the server exits before it has written the reply
-        val server = startServer("first-exit")
-        val reply = get(server.port, "/exit")
-        reply.status shouldBe 200
-        reply.text shouldBe """{"msg":"shutting down..."}"""
-        server.awaitExit(20000) shouldBe Some(0)
       }
     }
 

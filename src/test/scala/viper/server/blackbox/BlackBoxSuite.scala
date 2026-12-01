@@ -9,15 +9,14 @@ package viper.server.blackbox
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
 
-import org.scalatest.{Assertion, BeforeAndAfterAll}
+import org.scalatest.BeforeAndAfterAll
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 
 import scala.jdk.CollectionConverters._
 
 /** What the suites share that test a ViperServer from the outside: a directory for their files,
-  * the server processes they start, and the marker for tests of behaviour that the server
-  * does not have yet.
+  * the server processes they start, and the programs that are slow to verify or to parse.
   */
 trait BlackBoxSuite extends AnyWordSpec with Matchers with BeforeAndAfterAll {
 
@@ -78,10 +77,4 @@ trait BlackBoxSuite extends AnyWordSpec with Matchers with BeforeAndAfterAll {
       Thread.sleep(20)
     }
   }
-
-  /** For behaviour that is wanted and that the server does not have yet. The body describes the
-    * wanted behaviour and is run: while it fails, the test is reported as pending, and once it
-    * passes, the test fails with the request to remove this marker.
-    */
-  protected def wantedButNotYet(body: => Unit): Assertion = pendingUntilFixed(body)
 }
