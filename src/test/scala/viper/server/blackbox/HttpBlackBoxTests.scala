@@ -488,17 +488,33 @@ class HttpBlackBoxTests extends BlackBoxSuite {
 
       "interrupt a running verification, whose stream then ends properly" in {
         withEndless(port) { (id, stream) =>
+          mainServer.hasChildProcess shouldBe true
           val reply = get(port, s"/discard/$id")
           reply.status shouldBe 200
           reply.header("Content-Type") shouldBe Some("application/json")
           reply.text shouldBe interrupted(id)
           stream.ending shouldBe Complete
+          eventually("the verifier has gone", 10000)(!mainServer.hasChildProcess)
           eventually("the request is forgotten")(get(port, s"/discard/$id").text == doesNotExist(id))
         }
       }
     }
 
     "several requests are waiting" should {
+
+      "not verify a request before its result is fetched" in {
+        eventually("no verifier is left from the tests before", 10000)(!mainServer.hasChildProcess)
+        val id = submit(port, silicon(endlessFile))
+        try {
+          Thread.sleep(2000) // this small file has been parsed by now
+          mainServer.hasChildProcess shouldBe false
+          val stream = openStream(port, id)
+          try {
+            stream.readUntil(running)
+            mainServer.hasChildProcess shouldBe true
+          } finally stream.close()
+        } finally get(port, s"/discard/$id")
+      }
 
       "verify requests that are fetched together at the same time" in {
         val ids = Seq.fill(2)(submit(port, silicon(endlessFile)))

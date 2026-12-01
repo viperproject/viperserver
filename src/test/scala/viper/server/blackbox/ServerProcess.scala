@@ -11,6 +11,7 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
 
 import scala.collection.mutable.ArrayBuffer
+import scala.io.Source
 import scala.util.matching.Regex
 
 /** A ViperServer that runs in a process of its own, started the way a user starts it: the main
@@ -84,6 +85,22 @@ final class ServerProcess private(val process: Process, val options: Seq[String]
     if (process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) Some(process.exitValue()) else None
 
   def isAlive: Boolean = process.isAlive
+
+  /** Whether a verifier runs in this server. Silicon and Carbon run their solver as a child
+    * process for as long as they verify, and a server has no other child process.
+    */
+  def hasChildProcess: Boolean = process.descendants().findAny().isPresent
+
+  /** The names of the threads of the server's JVM, as `jcmd` of the JDK lists them. */
+  def threadNames: Seq[String] = {
+    val jcmd = new File(new File(System.getProperty("java.home"), "bin"), "jcmd").getPath
+    val dump = new ProcessBuilder(jcmd, process.pid().toString, "Thread.print").redirectErrorStream(true).start()
+    val source = Source.fromInputStream(dump.getInputStream, "UTF-8")
+    val printed = try source.getLines().toList finally source.close()
+    if (dump.waitFor() != 0) throw new AssertionError(s"jcmd failed:\n${printed.mkString("\n")}")
+    // each thread starts with a line like `"main" #1 prio=5 ...`
+    printed.collect { case line if line.startsWith("\"") => line.substring(1, line.indexOf('"', 1)) }
+  }
 
   /** ends the process, whatever state it is in */
   def destroy(): Unit = {
