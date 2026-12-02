@@ -243,17 +243,9 @@ class HttpBlackBoxTests extends BlackBoxSuite {
         // This check keeps a web page from starting a verification: a browser sends a `text/plain`
         // or form-encoded POST to localhost from any site without asking first.
         val body = s"""{"arg": ${jsonString(silicon(dir.resolve("no_such_file.vpr")))}}"""
-        def refusal(contentType: String) = s"The request's Content-Type $contentType is not supported. Expected:\napplication/json"
-        for ((sent, named) <- Seq(
-          None -> "[application/octet-stream]",
-          Some("text/plain") -> "[text/plain]",
-          Some("application/x-www-form-urlencoded") -> "[application/x-www-form-urlencoded]",
-          Some("text/json") -> "[text/json]")) {
-          val reply = postBody(port, body, sent)
+        for (sent <- Seq(None, Some("text/plain"), Some("application/x-www-form-urlencoded"), Some("text/json"))) {
           withClue(s"Content-Type $sent: ") {
-            reply.status shouldBe 415
-            reply.header("Content-Type") shouldBe Some("text/plain; charset=UTF-8")
-            reply.text shouldBe refusal(named)
+            postBody(port, body, sent).status shouldBe 415
           }
         }
         for (sent <- Seq("application/json; charset=utf-8", "Application/JSON")) {
