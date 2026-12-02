@@ -16,10 +16,11 @@ import viper.silver.verifier.{AbortedExceptionally, AbstractError, ErrorMessage}
 import viper.server.frontends.lsp.file.ProgressCoordinator
 import viper.silver.parser._
 
-import scala.concurrent.{Future, Promise}
+import scala.concurrent.{Await, Future}
+import scala.concurrent.duration.Duration
 
 trait MessageHandler extends ProjectManager with VerificationManager with QuantifierCodeLens with QuantifierInlayHints with SignatureHelp {
-  override def relay(backendClassName: Option[String]): Relay = new Relay(this, backendClassName)
+  override def relay(backendClassName: Option[String], after: Future[Any]): Relay = new Relay(this, backendClassName, after)
 
   var progress: ProgressCoordinator = null
 
@@ -78,8 +79,13 @@ trait MessageHandler extends ProjectManager with VerificationManager with Quanti
 
 /** Receives what one job reports and passes it on to the IDE: the job of a parse if
   * `backendClassName` is None, and of a verification with that backend otherwise.
+  *
+  * The relay handles nothing before `after` has completed. For a verification that is the moment
+  * at which the relay of its parse has handled everything: the backend runs meanwhile, but what
+  * it reports reaches the IDE after the results of the parse, and the verdict is worked out
+  * when the errors of the parse are known.
   */
-class Relay(task: MessageHandler, backendClassName: Option[String]) extends JobListener[Any] {
+class Relay(task: MessageHandler, backendClassName: Option[String], after: Future[Any]) extends JobListener[Any] {
   val coordinator = task.coordinator
 
   /** set when the run of this relay is stopped, and never cleared: from then on the relay drops
@@ -87,13 +93,8 @@ class Relay(task: MessageHandler, backendClassName: Option[String]) extends JobL
   @volatile private var off = false
   def switchOff(): Unit = off = true
 
-  private val errorsHandledPromise = Promise[Unit]()
-  /** Completes when the relay has handled the message with which a parse reports its errors, and
-    * at the latest with the end of the job. From then on the verdict for a parse without a
-    * program can be worked out. A parse reports its errors before its parse tree, so this does
-    * not wait until the parse tree is stored.
-    */
-  def errorsHandled: Future[Unit] = errorsHandledPromise.future
+  /** on the job's own thread, which has nothing else to do; a relay that is off drops everything anyway */
+  private def awaitTurn(): Unit = if (!off) Await.ready(after, Duration.Inf)
 
   /**
     * errors together with the offending node's position (only for errors that have an offending node (i.e. implement
@@ -115,29 +116,24 @@ class Relay(task: MessageHandler, backendClassName: Option[String]) extends JobL
   }
 
   override def onMessage(msg: Message): Unit = {
-    try receive(msg) finally msg match {
-      case _: AstConstructionFailureMessage | _: ExceptionReport => errorsHandledPromise.trySuccess(())
-      case _ =>
-    }
+    awaitTurn()
+    receive(msg)
   }
 
   override def onDone(outcome: JobOutcome[Any]): Unit = {
-    try {
-      if (off) {
-        coordinator.logger.debug(s"[receive@${task.filename}/${backendClassName.isDefined}] ignoring the end of the job because we are aborting: $outcome")
-      } else outcome match {
-        case JobOutcome.Completed(_) =>
-          coordinator.logger.debug(s"[receive@${task.filename}/${backendClassName.isDefined}] the job has completed")
-          if (backendClassName.isDefined) task.completionHandler(0)
-        case JobOutcome.Cancelled =>
-          // whoever cancelled the job tells the IDE
-          coordinator.logger.debug(s"[receive@${task.filename}/${backendClassName.isDefined}] the job was cancelled")
-        case JobOutcome.Failed(cause) =>
-          coordinator.logger.info(s"[receive@${task.filename}/${backendClassName.isDefined}] the job has failed with cause $cause")
-          if (backendClassName.isDefined) task.completionHandler(-1, Option(cause.getMessage).getOrElse(cause.toString)) // no success
-      }
-    } finally {
-      errorsHandledPromise.trySuccess(())
+    awaitTurn()
+    if (off) {
+      coordinator.logger.debug(s"[receive@${task.filename}/${backendClassName.isDefined}] ignoring the end of the job because we are aborting: $outcome")
+    } else outcome match {
+      case JobOutcome.Completed(_) =>
+        coordinator.logger.debug(s"[receive@${task.filename}/${backendClassName.isDefined}] the job has completed")
+        if (backendClassName.isDefined) task.completionHandler(0)
+      case JobOutcome.Cancelled =>
+        // whoever cancelled the job tells the IDE
+        coordinator.logger.debug(s"[receive@${task.filename}/${backendClassName.isDefined}] the job was cancelled")
+      case JobOutcome.Failed(cause) =>
+        coordinator.logger.info(s"[receive@${task.filename}/${backendClassName.isDefined}] the job has failed with cause $cause")
+        if (backendClassName.isDefined) task.completionHandler(-1, Option(cause.getMessage).getOrElse(cause.toString)) // no success
     }
   }
 

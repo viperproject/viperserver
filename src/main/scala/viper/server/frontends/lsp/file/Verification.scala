@@ -32,16 +32,11 @@ case class Parse(job: Job[Option[Program]], relay: Relay) {
   /** true once the parse has thrown; such a parse is not used for a verification again */
   def threw: Boolean = job.finished.value.exists(_.toOption.exists(_.isInstanceOf[JobOutcome.Failed]))
 
-  /** The program of this parse for the verification that follows it (see `Job.programOf`). A
-    * program is passed on as soon as the parser has returned it, while the relay may still be
-    * storing the parse result. Without a program, the verification ends at once, and the verdict
-    * that the IDE is then told is worked out from the errors of the parse. That end is therefore
-    * passed on when the relay has handled these errors.
+  /** The program of this parse for the verification that follows it (see `Job.programOf`). It is
+    * passed on as soon as the parser has returned, while the relay may still be storing the parse
+    * result.
     */
-  def program: Future[Option[Program]] = Job.programOf(job.finished.flatMap {
-    case noProgram @ (JobOutcome.Completed(None) | JobOutcome.Failed(_)) => relay.errorsHandled.map(_ => noProgram)(ExecutionContext.parasitic)
-    case other => Future.successful(other)
-  }(ExecutionContext.parasitic))
+  def program: Future[Option[Program]] = Job.programOf(job.finished)
 }
 
 /** a verification of a file, the relay that its job reports to, and the parse it takes its program from */
@@ -240,7 +235,7 @@ trait VerificationManager extends ManagesLeaf {
     */
   private def bookVerification(parse: Parse, backend: ViperBackendConfig, backendClassName: String): Boolean = {
     val program = Promise[Option[Program]]()
-    val receiver = relay(Some(backendClassName))
+    val receiver = relay(Some(backendClassName), parse.job.done)
     coordinator.server.verifyAst(program.future, file.toString(), backend, receiver, Some(coordinator.localLogger)) match {
       case Some(job) =>
         try {
@@ -279,7 +274,7 @@ trait VerificationManager extends ManagesLeaf {
       return None
     }
     this.resetDiagnostics(true)
-    val receiver = relay(None)
+    val receiver = relay(None, Future.unit)
     coordinator.server.constructAst(path.toString(), backend, receiver, Some(coordinator.localLogger), Some(loader)).map(job => {
       val parse = Parse(job, receiver)
       futureAst = Some(job.finished.map(_ => ()))
@@ -288,7 +283,8 @@ trait VerificationManager extends ManagesLeaf {
     })
   }
 
-  def relay(backendClassName: Option[String]): Relay
+  /** a relay for a parse (None) or for a verification with the given backend, which handles nothing before `after` has completed */
+  def relay(backendClassName: Option[String], after: Future[Any]): Relay
 
   def processErrors(backendClassName: Option[String], errors: Seq[AbstractError], errorMsgPrefix: Option[String] = None): Unit = {
     val errMsgPrefixWithWhitespace = errorMsgPrefix.map(s => s"$s ").getOrElse("")
