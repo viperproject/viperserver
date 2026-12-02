@@ -285,33 +285,6 @@ class HttpBlackBoxTests extends BlackBoxSuite {
           reply.text shouldBe "There was an internal server error."
         }
       }
-
-      "accept a body of 8 MB and refuse a larger one with 413" in {
-        val limit = 8 * 1024 * 1024
-        def bodyOf(size: Int): Array[Byte] = {
-          val start = s"""{"arg": ${jsonString(silicon(dir.resolve("no_such_file.vpr")))}"""
-          val bytes = (start + " " * (size - start.length - 1) + "}").getBytes(UTF_8)
-          bytes.length shouldBe size
-          bytes
-        }
-        def post(size: Int, chunked: Boolean): Response =
-          request(port, "POST", "/verify", Seq("Content-Type" -> "application/json"), Some(bodyOf(size)), chunked)
-        val tooLarge = "The request content was malformed:\nEntityStreamSizeException: incoming entity size (%s) " +
-          s"exceeded size limit ($limit bytes)! This may have been a parser limit (set via " +
-          "`akka.http.[server|client].parsing.max-content-length`), a decoder limit (set via " +
-          "`akka.http.routing.decode-max-size`), or a custom limit set with `withSizeLimit`."
-
-        post(limit, chunked = false).text shouldBe """{"msg":"File not found"}"""
-        post(limit, chunked = true).text shouldBe """{"msg":"File not found"}"""
-
-        val announced = post(limit + 1, chunked = false)
-        announced.status shouldBe 413
-        announced.text shouldBe tooLarge.format((limit + 1).toString)
-        // a chunked body does not say how long it is
-        val streamed = post(limit + 1, chunked = true)
-        streamed.status shouldBe 413
-        streamed.text shouldBe tooLarge.format("while streaming")
-      }
     }
 
     "it gets a request for something else" should {

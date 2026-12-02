@@ -6,7 +6,7 @@
 
 package viper.server.blackbox
 
-import java.io.{ByteArrayInputStream, ByteArrayOutputStream, IOException, InputStream}
+import java.io.{ByteArrayOutputStream, IOException, InputStream}
 import java.net.URI
 import java.net.http.{HttpClient, HttpRequest, HttpResponse}
 import java.nio.charset.StandardCharsets.UTF_8
@@ -87,14 +87,11 @@ object Http {
     override def toString: String = s"$status ${head.headers().map()} $ending\n$text"
   }
 
-  /** Sends a request and returns when the status line and the headers of the response are there.
-    * A body with `chunked` set is sent without its length.
-    */
+  /** Sends a request and returns when the status line and the headers of the response are there. */
   def open(port: Int, method: String, path: String, headers: Seq[(String, String)] = Seq.empty, body: Option[Array[Byte]] = None,
-           chunked: Boolean = false, timeoutMs: Long = 30000, host: String = "127.0.0.1"): Response = {
+           timeoutMs: Long = 30000, host: String = "127.0.0.1"): Response = {
     val publisher = body match {
       case None => HttpRequest.BodyPublishers.noBody()
-      case Some(bytes) if chunked => HttpRequest.BodyPublishers.ofInputStream(() => new ByteArrayInputStream(bytes))
       case Some(bytes) => HttpRequest.BodyPublishers.ofByteArray(bytes)
     }
     val request = HttpRequest.newBuilder(URI.create(s"http://$host:$port$path")).method(method, publisher).timeout(Duration.ofMillis(timeoutMs))
@@ -104,8 +101,8 @@ object Http {
 
   /** a request and its whole response */
   def request(port: Int, method: String, path: String, headers: Seq[(String, String)] = Seq.empty, body: Option[Array[Byte]] = None,
-              chunked: Boolean = false, timeoutMs: Long = 30000, host: String = "127.0.0.1"): Response = {
-    val response = open(port, method, path, headers, body, chunked, timeoutMs, host)
+              timeoutMs: Long = 30000, host: String = "127.0.0.1"): Response = {
+    val response = open(port, method, path, headers, body, timeoutMs, host)
     response.ending(timeoutMs)
     response
   }
