@@ -11,6 +11,8 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
 
 import scala.collection.mutable.ArrayBuffer
+import scala.io.Source
+import scala.jdk.CollectionConverters._
 import scala.util.matching.Regex
 
 /** A ViperServer that runs in a process of its own, started the way a user starts it: the main
@@ -18,7 +20,7 @@ import scala.util.matching.Regex
   * output, its exit code and the port it listens on.
   *
   * The process is started from the class path of the running test JVM, so that it runs the code
-  * under test and finds the classes of the test sources, e.g. [[ScriptedBackend]].
+  * under test.
   */
 final class ServerProcess private(val process: Process, val options: Seq[String]) {
 
@@ -84,6 +86,27 @@ final class ServerProcess private(val process: Process, val options: Seq[String]
     if (process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) Some(process.exitValue()) else None
 
   def isAlive: Boolean = process.isAlive
+
+  /** Whether a verifier runs in this server: Silicon runs Z3 and Carbon runs Boogie as a child
+    * process for as long as they verify. The processes are told by their names, because on
+    * Windows a server has another child process, the host of its console.
+    */
+  def runsSolver: Boolean =
+    process.descendants().iterator().asScala
+      .flatMap(child => child.info().command().map[Option[String]](Some(_)).orElse(None))
+      .map(command => new File(command).getName.toLowerCase)
+      .exists(name => name.startsWith("z3") || name.startsWith("boogie"))
+
+  /** The names of the threads of the server's JVM, as `jcmd` of the JDK lists them. */
+  def threadNames: Seq[String] = {
+    val jcmd = new File(new File(System.getProperty("java.home"), "bin"), "jcmd").getPath
+    val dump = new ProcessBuilder(jcmd, process.pid().toString, "Thread.print").redirectErrorStream(true).start()
+    val source = Source.fromInputStream(dump.getInputStream, "UTF-8")
+    val printed = try source.getLines().toList finally source.close()
+    if (dump.waitFor() != 0) throw new AssertionError(s"jcmd failed:\n${printed.mkString("\n")}")
+    // each thread starts with a line like `"main" #1 prio=5 ...`
+    printed.collect { case line if line.startsWith("\"") => line.substring(1, line.indexOf('"', 1)) }
+  }
 
   /** ends the process, whatever state it is in */
   def destroy(): Unit = {

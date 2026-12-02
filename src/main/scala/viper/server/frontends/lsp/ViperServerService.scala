@@ -6,49 +6,33 @@
 
 package viper.server.frontends.lsp
 
-import akka.actor.Props
 import ch.qos.logback.classic.Logger
 import viper.server.ViperConfig
-import viper.server.core.{VerificationExecutionContext, ViperBackendConfig, ViperCoreServer}
+import viper.server.core.{Job, JobListener, VerificationExecutionContext, ViperBackendConfig, ViperCoreServer}
 import viper.server.utility.ReformatterAstGenerator
-import viper.server.utility.Helpers.validateViperFile
-import viper.server.vsi.VerificationProtocol.StopAstConstruction
-import viper.server.vsi.{AstJobId, DefaultVerificationServerStart, VerJobId}
+import viper.server.vsi.DefaultVerificationServerStart
+import viper.silver.ast.Program
 import viper.silver.parser.ReformatPrettyPrinter
 import viper.silver.ast.utility.FileLoader
 
-import scala.concurrent.Future
 
 class ViperServerService(config: ViperConfig)(override implicit val executor: VerificationExecutionContext)
   extends ViperCoreServer(config)(executor) with DefaultVerificationServerStart {
 
-  def constructAst(file: String, backend: ViperBackendConfig, localLogger: Option[Logger] = None, loader: Option[FileLoader]): AstJobId = {
+  /** Starts a parse of `file` that reports to `listener`. None if the server is busy. */
+  def constructAst(file: String, backend: ViperBackendConfig, listener: JobListener[Option[Program]],
+                   localLogger: Option[Logger] = None, loader: Option[FileLoader]): Option[Job[Option[Program]]] = {
     val logger = combineLoggers(localLogger)
     logger.debug("Requesting ViperServer to start new job...")
-
-    if (!validateViperFile(file)) {
-      logger.debug(s"file not found: $file")
-      return AstJobId(-1)
-    }
-
-    requestAst(file, backend, localLogger, loader)
+    requestAst(file, backend, listener, localLogger, loader)
   }
 
-  def verifyAst(astJob: AstJobId, file: String, backend: ViperBackendConfig, localLogger: Option[Logger] = None): VerJobId = {
-    if (astJob.id < 0) {
-      return VerJobId(-1)
-    }
-    val logger = combineLoggers(localLogger)
-
-    val ver_id = verifyWithAstJob(file, astJob, backend, localLogger)
-    if (ver_id.id >= 0) {
-      logger.info(s"Verification process #${ver_id.id} has successfully started.")
-    } else {
-      logger.debug(s"Could not start verification process. " +
-        s"the maximum number of active verification jobs are currently running (${ver_jobs.MAX_ACTIVE_JOBS}).")
-    }
-    ver_id
-  }
+  /** Books a verification of the program that `parse` constructs. The verification reports to
+    * `listener`. None if the server is busy.
+    */
+  def verifyAst(parse: Job[Option[Program]], file: String, backend: ViperBackendConfig, listener: JobListener[Unit],
+                localLogger: Option[Logger] = None): Option[Job[Unit]] =
+    verify(file, backend, parse, listener, localLogger)
 
   def reformatFile(file: String, localLogger: Option[Logger] = None): Option[String] = {
     val logger = combineLoggers(localLogger)
@@ -65,72 +49,13 @@ class ViperServerService(config: ViperConfig)(override implicit val executor: Ve
     }
   }
 
-  def startStreaming(jid: VerJobId, relayActor_props: Props, localLogger: Option[Logger] = None): Option[Future[Unit]] = {
-    val logger = combineLoggers(localLogger)
-    logger.debug("Sending verification request to ViperServer...")
-    val relay_actor = system.actorOf(relayActor_props)
-    streamMessages(jid, relay_actor, include_ast = true).map(_.map(_ => ()))
-  }
-  def startStreamingAst(jid: AstJobId, relayActor_props: Props, localLogger: Option[Logger] = None): Option[Future[Unit]] = {
-    val logger = combineLoggers(localLogger)
-    val relay_actor = system.actorOf(relayActor_props)
-    logger.debug(s"Sending ast construct request to ViperServer... (${relay_actor.toString()})")
-    streamMessages(jid, relay_actor).map(_.map(_ => ()))
-  }
-  def startStreamingVer(jid: VerJobId, relayActor_props: Props, localLogger: Option[Logger] = None): Option[Future[Unit]] = {
-    val logger = combineLoggers(localLogger)
-    val relay_actor = system.actorOf(relayActor_props)
-    logger.debug(s"Sending verification request to ViperServer... (${relay_actor.toString()})")
-    streamMessages(jid, relay_actor, include_ast = false).map(_.map(_ => {
-      logger.debug("Done verification request to ViperServer...")
-      ()
-    }))
-  }
-
-  def stopVerification(jid: VerJobId, localLogger: Option[Logger] = None): Future[Boolean] = {
-    val logger = combineLoggers(localLogger)
-    ver_jobs.lookupJob(jid) match {
-      case Some(handle_future) =>
-        // the actual interrupt is delegated to `interruptVerification`. Note that the interrupted
-        // job's task completes its message queue once it finished tearing down, which discards the
-        // job and stops its actors (see `initializeProcess`)
-        val interrupted = interruptVerification(jid)
-        // Free the ver slot so new jobs can be added immediately:
-        discardVerificationJobEagerly(jid)
-        // Stop ast construction:
-        handle_future.foreach(handle => handle.prev_job_id.foreach(astJobId => stopAstConstruction(astJobId, localLogger)))
-        interrupted.map(verResult => {
-          logger.info(s"verification stopped for job #$jid")
-          verResult
-        })
-      case _ =>
-        // Did not find a job with this jid.
-        logger.warn(s"stopVerification - The verification job #$jid does not exist and can thus not be stopped.")
-        Future.successful(false)
+  /** Stops `job` without waiting for it. Returns whether this call has stopped it. */
+  def stopVerification(job: Job[Unit], localLogger: Option[Logger] = None): Boolean = {
+    val stopped = job.cancel()
+    if (stopped) {
+      combineLoggers(localLogger).info(s"verification stopped for job #${job.id}")
     }
-  }
-
-  def stopAstConstruction(jid: AstJobId, localLogger: Option[Logger] = None): Unit = {
-    stopOnlyAstConstruction(jid, localLogger).map { found =>
-      if (found) discardAstJob(jid)
-    }
-  }
-
-  def stopOnlyAstConstruction(jid: AstJobId, localLogger: Option[Logger] = None): Future[Boolean] = {
-    val combinedLogger = combineLoggers(localLogger)
-    ast_jobs.lookupJob(jid) match {
-      case Some(handle_future) =>
-        handle_future.map { handle =>
-          handle.job_actor ! StopAstConstruction
-          // the job's actor is stopped as soon as the job's message queue completes (see `initializeProcess`)
-          combinedLogger.info(s"ast construction stopped for job #$jid")
-          true
-        }
-      case _ =>
-        // Did not find a job with this jid.
-        combinedLogger.warn(s"stopVerification - The AST construction job #$jid does not exist and can thus not be stopped.")
-        Future.successful(false)
-    }
+    stopped
   }
 
   def isSupportedType(t: String): Boolean = {
