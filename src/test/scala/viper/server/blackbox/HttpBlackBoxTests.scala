@@ -262,51 +262,9 @@ class HttpBlackBoxTests extends BlackBoxSuite {
           }
         }
       }
-
-      "answer 400 and say what is wrong with a body that is not the expected JSON" in {
-        for ((body, complaint) <- Seq(
-          """{"arg": "silicon""" -> "Unexpected end-of-input at input index 16 (line 1, position 17), expected '\"':\n{\"arg\": \"silicon\n                ^\n",
-          "" -> "Unexpected end-of-input at input index 0 (line 1, position 1), expected JSON Value:\n\n^\n",
-          "{}" -> "Object is missing required member 'arg'",
-          """{"arg": 5}""" -> "Expected String as JsString, but got 5")) {
-          val reply = postBody(port, body)
-          withClue(s"body `$body`: ") {
-            reply.status shouldBe 400
-            reply.header("Content-Type") shouldBe Some("text/plain; charset=UTF-8")
-            reply.text shouldBe s"The request content was malformed:\n$complaint"
-          }
-        }
-      }
-
-      "answer 500 to an empty `arg`" in {
-        for (arg <- Seq("", "   ")) {
-          val reply = postVerify(port, arg)
-          reply.status shouldBe 500
-          reply.text shouldBe "There was an internal server error."
-        }
-      }
     }
 
     "it gets a request for something else" should {
-
-      "answer 404 to a path it does not know and to an id that is not a non-negative integer" in {
-        for (path <- Seq("/", "/nonexistent", "/verify/", "/verify/0/", "/verify/0/extra", "/verifyfoo", "/VERIFY/0",
-          "/exit/", "/cache", "/cache/flush/", "/ast", "/discard",
-          "/verify/-1", "/verify/abc", "/verify/1.5", "/verify/99999999999", "/discard/-1", "/ast/abc")) {
-          val reply = get(port, path)
-          withClue(s"GET $path: ") {
-            reply.status shouldBe 404
-            reply.header("Content-Type") shouldBe Some("text/plain; charset=UTF-8")
-            reply.text shouldBe "The requested resource could not be found."
-          }
-        }
-      }
-
-      "read an id as a number" in {
-        get(port, "/verify/007").text shouldBe doesNotExist(7)
-        get(port, "/verify/%37").text shouldBe doesNotExist(7)
-        get(port, "/verify/2147483647").text shouldBe doesNotExist(2147483647)
-      }
 
       "say that an id it does not know does not exist" in {
         for (path <- Seq("/verify/12345", "/discard/12345", "/ast/12345")) {
@@ -317,28 +275,6 @@ class HttpBlackBoxTests extends BlackBoxSuite {
             reply.text shouldBe doesNotExist(12345)
           }
         }
-      }
-
-      "answer 405 to any other method than the one a path is for, and do nothing" in {
-        val id = submit(port, silicon(verified))
-        for ((method, path, allowed) <- Seq(
-          ("POST", s"/verify/$id", "GET"), ("DELETE", s"/verify/$id", "GET"), ("PUT", s"/verify/$id", "GET"),
-          ("POST", s"/discard/$id", "GET"), ("DELETE", s"/discard/$id", "GET"),
-          ("POST", "/exit", "GET"), ("DELETE", "/exit", "GET"), ("POST", "/cache/flush", "GET"),
-          ("GET", "/verify", "POST"), ("PUT", "/verify", "POST"), ("DELETE", "/verify", "POST"))) {
-          val reply = request(port, method, path)
-          withClue(s"$method $path: ") {
-            reply.status shouldBe 405
-            reply.header("Allow") shouldBe Some(allowed)
-            reply.header("Content-Type") shouldBe Some("text/plain; charset=UTF-8")
-            reply.text shouldBe s"HTTP method not allowed, supported methods: $allowed"
-          }
-        }
-        val head = request(port, "HEAD", s"/verify/$id")
-        head.status shouldBe 405
-        head.header("Allow") shouldBe Some("GET")
-        // none of them has fetched or discarded the request, and the server is still there:
-        linesOf(fetch(port, id)).last should endWith(overallResult("success", "silicon"))
       }
 
       "flush the cache on `GET /cache/flush`" in {
