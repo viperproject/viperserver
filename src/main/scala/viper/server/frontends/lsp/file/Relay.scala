@@ -32,8 +32,6 @@ trait MessageHandler extends ProjectManager with VerificationManager with Quanti
       ParsingFailed
     } else if (!typeCheckingCompleted) {
       TypecheckingFailed
-    } else if (is_aborting) {
-      Aborted
     } else if (errorCount != 0) {
       VerificationFailed
     } else {
@@ -52,30 +50,19 @@ trait MessageHandler extends ProjectManager with VerificationManager with Quanti
       var success = NA
       val mt = if (this.manuallyTriggered) 1 else 0
 
-      val isVerifyingStage = true
+      // inform client about postProcessing
+      success = determineSuccess(code)
+      params = lsp.StateChangeParams(PostProcessing.id, filename = filename)
+      coordinator.sendStateChangeNotification(params, Some(this))
 
-      // do we need to start a followUp Stage?
-      if (isVerifyingStage) {
-        // inform client about postProcessing
-        success = determineSuccess(code)
-        params = lsp.StateChangeParams(PostProcessing.id, filename = filename)
-        coordinator.sendStateChangeNotification(params, Some(this))
+      // notify client about outcome of verification
+      params = lsp.StateChangeParams(Ready.id, success = success.id, manuallyTriggered = mt,
+        filename = filename, time = timeMs.toDouble / 1000, verificationCompleted = 1, uri = file_uri,
+        error = error)
+      coordinator.sendStateChangeNotification(params, Some(this))
 
-        // notify client about outcome of verification
-        params = lsp.StateChangeParams(Ready.id, success = success.id, manuallyTriggered = mt,
-          filename = filename, time = timeMs.toDouble / 1000, verificationCompleted = 1, uri = file_uri,
-          error = error)
-        coordinator.sendStateChangeNotification(params, Some(this))
-
-        if (code != 0 && code != 1 && code != 899) {
-          coordinator.logger.debug(s"Verification Backend Terminated Abnormally: with code $code")
-        }
-      } else {
-        success = if (is_aborting) Aborted else Success
-        params = lsp.StateChangeParams(Ready.id, success = success.id, manuallyTriggered = mt,
-          filename = filename, time = timeMs.toDouble / 1000, verificationCompleted = 0, uri = file_uri,
-          error = "")
-        coordinator.sendStateChangeNotification(params, Some(this))
+      if (code != 0 && code != 1 && code != 899) {
+        coordinator.logger.debug(s"Verification Backend Terminated Abnormally: with code $code")
       }
 
       // reset for next verification
@@ -108,7 +95,6 @@ class Relay(task: MessageHandler, backendClassName: Option[String]) extends JobL
     * everything, also when the file has started its next run meanwhile */
   @volatile private var off = false
   def switchOff(): Unit = off = true
-  private def dropping: Boolean = off || task.is_aborting
 
   private val errorsHandledPromise = Promise[Unit]()
   /** Completes when the relay has handled the message with which a parse reports its errors, and
@@ -148,7 +134,7 @@ class Relay(task: MessageHandler, backendClassName: Option[String]) extends JobL
   override def onDone(outcome: JobOutcome[Any]): Unit = {
     opened.await()
     try {
-      if (dropping) {
+      if (off) {
         coordinator.logger.debug(s"[receive@${task.filename}/${backendClassName.isDefined}] ignoring the end of the job because we are aborting: $outcome")
       } else outcome match {
         case JobOutcome.Completed(_) =>
@@ -167,7 +153,7 @@ class Relay(task: MessageHandler, backendClassName: Option[String]) extends JobL
   }
 
   private def receive(msg: Message): Unit = msg match {
-    case m if dropping =>
+    case m if off =>
       coordinator.logger.debug(s"[receive@${task.filename}/${backendClassName.isDefined}] ignoring message because we are aborting: $m")
 
     case PProgramReport(typeckSuccess, pProgram) =>

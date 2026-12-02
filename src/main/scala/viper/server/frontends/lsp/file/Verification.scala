@@ -128,7 +128,6 @@ trait VerificationManager extends ManagesLeaf {
   var internalErrorMessage: String = ""
 
   //state specific to one verification
-  var is_aborting: Boolean = false
   var is_verifying: Boolean = false
   var state: VerificationState = Stopped
   var manuallyTriggered: Boolean = _
@@ -153,7 +152,6 @@ trait VerificationManager extends ManagesLeaf {
     manuallyTriggered = mt
 
     is_verifying = true
-    is_aborting = false
     state = Stopped
     neverParsed = false
     timeMs = 0
@@ -176,7 +174,6 @@ trait VerificationManager extends ManagesLeaf {
       }
       case Some(run) => {
         coordinator.logger.info("Aborting running verification.")
-        is_aborting = true
         run.relay.switchOff()
         run.parse.relay.switchOff()
         coordinator.server.stopVerification(run.job, Some(coordinator.localLogger))
