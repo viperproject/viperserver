@@ -6,22 +6,21 @@
 
 package viper.server.frontends.lsp.file
 
-import viper.server.core.{Job, JobListener, JobOutcome}
+import viper.server.core.{JobListener, JobOutcome}
 import viper.server.frontends.lsp
 import viper.server.frontends.lsp.VerificationState._
 import viper.server.frontends.lsp.VerificationSuccess._
 import viper.silver.ast
-import viper.silver.ast.Program
 import viper.silver.reporter._
 import viper.silver.verifier.{AbortedExceptionally, AbstractError, ErrorMessage}
 import viper.server.frontends.lsp.file.ProgressCoordinator
 import viper.silver.parser._
 
-import scala.concurrent.Await
+import scala.concurrent.{Await, Future, Promise}
 import scala.concurrent.duration.Duration
 
 trait MessageHandler extends ProjectManager with VerificationManager with QuantifierCodeLens with QuantifierInlayHints with SignatureHelp {
-  override def relay(backendClassName: Option[String], parse: Option[Job[Option[Program]]]): Relay = new Relay(this, backendClassName, parse)
+  override def relay(backendClassName: Option[String], parse: Option[Relay]): Relay = new Relay(this, backendClassName, parse)
 
   var progress: ProgressCoordinator = null
 
@@ -82,14 +81,17 @@ trait MessageHandler extends ProjectManager with VerificationManager with Quanti
 /** Receives what one job reports and passes it on to the IDE: the job of a parse if
   * `backendClassName` is None, and of a verification with that backend otherwise.
   *
-  * `parse` is the parse job that a verification takes its program from, if there is one. The
-  * relay of the verification handles nothing before the relay of that parse has handled
-  * everything: the backend runs meanwhile, but what it reports reaches the IDE after the
-  * results of the parse, and the verdict is worked out when the outcome of the parse and its
-  * errors are known.
+  * `parse` is the relay of the parse that a verification takes its program from, if there is
+  * one. The relay of the verification handles nothing before that relay has handled everything:
+  * the backend runs meanwhile, but what it reports reaches the IDE after the results of the
+  * parse, and the verdict is worked out when the outcome of the parse and its errors are known.
   */
-class Relay(task: MessageHandler, backendClassName: Option[String], parse: Option[Job[Option[Program]]]) extends JobListener[Any] {
+class Relay(task: MessageHandler, backendClassName: Option[String], parse: Option[Relay]) extends JobListener[Any] {
   val coordinator = task.coordinator
+
+  private val endedPromise = Promise[JobOutcome[Any]]()
+  /** completes when this relay has handled everything that its job reported, with how the job ended */
+  def ended: Future[JobOutcome[Any]] = endedPromise.future
 
   /** set when the run of this relay is stopped, and never cleared: from then on the relay drops
     * everything, also when the file has started its next run meanwhile */
@@ -97,9 +99,9 @@ class Relay(task: MessageHandler, backendClassName: Option[String], parse: Optio
   def switchOff(): Unit = off = true
 
   /** on the job's own thread, which has nothing else to do; a relay that is off drops everything anyway */
-  private def awaitTurn(): Unit = if (!off) parse.foreach(p => Await.ready(p.done, Duration.Inf))
+  private def awaitTurn(): Unit = if (!off) parse.foreach(p => Await.ready(p.ended, Duration.Inf))
   /** whether the parse has ended without a program; to be read after `awaitTurn` */
-  private def noProgram: Boolean = parse.exists(_.done.value.exists(_.toOption.contains(JobOutcome.Completed(None))))
+  private def noProgram: Boolean = parse.exists(_.ended.value.exists(_.toOption.contains(JobOutcome.Completed(None))))
 
   /**
     * errors together with the offending node's position (only for errors that have an offending node (i.e. implement
@@ -125,7 +127,7 @@ class Relay(task: MessageHandler, backendClassName: Option[String], parse: Optio
     receive(msg)
   }
 
-  override def onDone(outcome: JobOutcome[Any]): Unit = {
+  override def onDone(outcome: JobOutcome[Any]): Unit = try {
     awaitTurn()
     if (off) {
       coordinator.logger.debug(s"[receive@${task.filename}/${backendClassName.isDefined}] ignoring the end of the job because we are aborting: $outcome")
@@ -140,6 +142,8 @@ class Relay(task: MessageHandler, backendClassName: Option[String], parse: Optio
         coordinator.logger.info(s"[receive@${task.filename}/${backendClassName.isDefined}] the job has failed with cause $cause")
         if (backendClassName.isDefined) task.completionHandler(-1, Option(cause.getMessage).getOrElse(cause.toString)) // no success
     }
+  } finally {
+    endedPromise.success(outcome)
   }
 
   private def receive(msg: Message): Unit = msg match {

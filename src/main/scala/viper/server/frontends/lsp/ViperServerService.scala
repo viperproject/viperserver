@@ -15,7 +15,6 @@ import viper.silver.ast.Program
 import viper.silver.parser.ReformatPrettyPrinter
 import viper.silver.ast.utility.FileLoader
 
-import scala.concurrent.Future
 
 class ViperServerService(config: ViperConfig)(override implicit val executor: VerificationExecutionContext)
   extends ViperCoreServer(config)(executor) with DefaultVerificationServerStart {
@@ -28,13 +27,12 @@ class ViperServerService(config: ViperConfig)(override implicit val executor: Ve
     requestAst(file, backend, listener, localLogger, loader)
   }
 
-  /** Books a verification of the program that `program` yields, e.g. the one that a parse
-    * constructs (see `Job.programOf`). The verification reports to `listener`. None if the server
-    * is busy.
+  /** Books a verification of the program that `parse` constructs. The verification reports to
+    * `listener`. None if the server is busy.
     */
-  def verifyAst(program: Future[Option[Program]], file: String, backend: ViperBackendConfig, listener: JobListener[Unit],
+  def verifyAst(parse: Job[Option[Program]], file: String, backend: ViperBackendConfig, listener: JobListener[Unit],
                 localLogger: Option[Logger] = None): Option[Job[Unit]] =
-    verify(file, backend, program, listener, localLogger)
+    verify(file, backend, parse, listener, localLogger)
 
   def reformatFile(file: String, localLogger: Option[Logger] = None): Option[String] = {
     val logger = combineLoggers(localLogger)

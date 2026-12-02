@@ -20,7 +20,7 @@ import java.io.File
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue, CountDownLatch, CyclicBarrier, RejectedExecutionException, TimeUnit}
 import scala.concurrent.duration._
-import scala.concurrent.{Await, ExecutionContext, Future, Promise}
+import scala.concurrent.{Await, Future, Promise}
 import scala.jdk.CollectionConverters._
 import scala.util.Try
 import scala.util.control.NonFatal
@@ -77,9 +77,9 @@ class TestJobServer(maxActiveJobs: Int = 3)(implicit context: VerificationExecut
   def submitVerification(task: MessageStreamingTask[Unit], listener: JobListener[Unit]): Option[Job[Unit]] =
     jobEngine.submit(JobKind.Verification, task, listener)
 
-  def submitVerificationOf(input: Future[Option[String]], mkTask: String => MessageStreamingTask[Unit],
+  def submitVerificationOf(ast: Job[Option[String]], mkTask: String => MessageStreamingTask[Unit],
                            listener: JobListener[Unit]): Option[Job[Unit]] =
-    jobEngine.submitWaiting(JobKind.Verification, input, mkTask, (), listener)
+    jobEngine.submitAfter(JobKind.Verification, ast, mkTask, (), listener)
 
   def countedAstJobs: Int = jobEngine.activeJobs(JobKind.Ast)
   def countedVerificationJobs: Int = jobEngine.activeJobs(JobKind.Verification)
@@ -126,6 +126,9 @@ class Recorder[R] extends JobListener[R] {
 
   private val received = new ConcurrentLinkedQueue[String]()
   val outcomes = new ConcurrentLinkedQueue[JobOutcome[R]]()
+  private val endedPromise = Promise[JobOutcome[R]]()
+  /** how the job of this listener ended; completes once the listener has been told */
+  def ended: Future[JobOutcome[R]] = endedPromise.future
   /** the threads that called this listener */
   val callers: java.util.Set[Thread] = ConcurrentHashMap.newKeySet[Thread]()
   /** messages that came after `onDone` */
@@ -148,7 +151,7 @@ class Recorder[R] extends JobListener[R] {
   override def onDone(outcome: JobOutcome[R]): Unit = {
     callers.add(Thread.currentThread())
     outcomes.add(outcome)
-    onEnd(outcome)
+    try onEnd(outcome) finally endedPromise.trySuccess(outcome)
   }
 
   def messages: List[String] = received.asScala.toList
@@ -284,9 +287,8 @@ class JobEngineTests extends AnyWordSpec with Matchers {
 
     "give its listener all messages in order, then the outcome, exactly once" in withServer() { server =>
       val listener = new Recorder[Unit]
-      val job = server.submitVerification(worker[Unit](Seq("m1", "m2", "m3"), ()), listener).get
-      await(job.done) shouldBe Completed(())
-      await(job.finished) shouldBe Completed(())
+      server.submitVerification(worker[Unit](Seq("m1", "m2", "m3"), ()), listener).get
+      await(listener.ended) shouldBe Completed(())
       listener.messages shouldBe List("m1", "m2", "m3")
       listener.outcomes.asScala.toList shouldBe List(Completed(()))
       listener.late shouldBe empty
@@ -295,8 +297,8 @@ class JobEngineTests extends AnyWordSpec with Matchers {
     "call its listener from one thread, which is neither the job's nor the submitter's" in withServer() { server =>
       val listener = new Recorder[Unit]
       val task = new ScriptedTask[Unit](t => (1 to 100).foreach(i => t.say(s"m$i")))
-      val job = server.submitVerification(task, listener).get
-      await(job.done) shouldBe Completed(())
+      server.submitVerification(task, listener).get
+      await(listener.ended) shouldBe Completed(())
       listener.callers.size shouldBe 1
       listener.callers.asScala.head should not be task.thread
       listener.callers.asScala.head should not be Thread.currentThread()
@@ -305,8 +307,8 @@ class JobEngineTests extends AnyWordSpec with Matchers {
     "deliver more messages than the buffer of the actor-based jobs holds without losing or reordering any" in withServer() { server =>
       val messages = (1 to 25000).map(i => s"m$i")
       val listener = new Recorder[Unit]
-      val job = server.submitVerification(worker[Unit](messages, ()), listener).get
-      await(job.done) shouldBe Completed(())
+      server.submitVerification(worker[Unit](messages, ()), listener).get
+      await(listener.ended) shouldBe Completed(())
       listener.messages shouldBe messages.toList
     }
 
@@ -331,7 +333,8 @@ class JobEngineTests extends AnyWordSpec with Matchers {
         task.end(success = failures.isEmpty)
       })
       val listener = new Recorder[Unit]
-      await(server.submitVerification(task, listener).get.done) shouldBe Completed(())
+      server.submitVerification(task, listener).get
+      await(listener.ended) shouldBe Completed(())
       failures shouldBe empty
       val received = listener.messages
       received.size shouldBe threads * perThread
@@ -349,31 +352,31 @@ class JobEngineTests extends AnyWordSpec with Matchers {
         listenerIsStuck.countDown()
         listenerMayContinue.await()
       }
-      val job = server.submitVerification(task, listener).get
+      server.submitVerification(task, listener).get
       try {
         awaitLatch(listenerIsStuck)
         // the task reports everything and returns while its listener is stuck at the first message:
-        await(job.finished) shouldBe Completed(())
-        assert(!job.done.isCompleted, "the job was done although its listener had not received everything")
-        server.countedVerificationJobs shouldBe 0
+        eventually(server.countedVerificationJobs == 0)
+        listener.messages shouldBe List("m1")
+        listener.outcomes shouldBe empty
       } finally {
         listenerMayContinue.countDown()
       }
-      await(job.done) shouldBe Completed(())
+      await(listener.ended) shouldBe Completed(())
       listener.messages shouldBe messages.toList
     }
 
     "give the listener of an AST job its messages and its result" in withServer() { server =>
       val listener = new Recorder[Option[String]]
-      val job = server.submitAst(worker[Option[String]](Seq("a1", "a2"), Some("program")), listener).get
-      await(job.done) shouldBe Completed(Some("program"))
+      server.submitAst(worker[Option[String]](Seq("a1", "a2"), Some("program")), listener).get
+      await(listener.ended) shouldBe Completed(Some("program"))
       listener.messages shouldBe List("a1", "a2")
     }
 
     "be refused at capacity, and be admitted again as soon as an earlier job has finished" in withServer(maxActiveJobs = 2) { server =>
       val blocked = (1 to 2).map(i => worker[Unit](Seq(s"m$i"), (), blockAfter = Some(1)))
       val listeners = blocked.map(_ => new Recorder[Unit])
-      val jobs = blocked.zip(listeners).map { case (task, listener) => server.submitVerification(task, listener).get }
+      blocked.zip(listeners).foreach { case (task, listener) => server.submitVerification(task, listener).get }
       val refused = new Recorder[Unit]
       server.submitVerification(worker[Unit](Seq("rejected"), ()), refused) shouldBe None
       // AST jobs are counted on their own:
@@ -381,13 +384,12 @@ class JobEngineTests extends AnyWordSpec with Matchers {
       ast should not be None
 
       blocked.foreach(_.release.countDown())
-      jobs.foreach(job => await(job.finished) shouldBe Completed(()))
-      // no waiting: the slot is free before `finished` completes
+      listeners.foreach(listener => await(listener.ended) shouldBe Completed(()))
+      // no waiting: the slot is free before the listener is told the end
       val listener = new Recorder[Unit]
-      val job = server.submitVerification(worker[Unit](Seq("admitted"), ()), listener).get
-      await(job.done) shouldBe Completed(())
+      server.submitVerification(worker[Unit](Seq("admitted"), ()), listener).get
+      await(listener.ended) shouldBe Completed(())
       listener.messages shouldBe List("admitted")
-      jobs.foreach(job => await(job.done))
       listeners.map(_.messages) shouldBe List(List("m1"), List("m2"))
       refused.outcomes shouldBe empty
     }
@@ -399,8 +401,7 @@ class JobEngineTests extends AnyWordSpec with Matchers {
       awaitLatch(task.started)
 
       job.cancel() shouldBe true
-      await(job.done) shouldBe Cancelled
-      await(job.finished) shouldBe Cancelled
+      await(listener.ended) shouldBe Cancelled
       listener.messages shouldBe List("before")
       listener.outcomes.asScala.toList shouldBe List(Cancelled)
       assert(task.wasInterrupted)
@@ -431,10 +432,9 @@ class JobEngineTests extends AnyWordSpec with Matchers {
       eventually(reports >= 10)
 
       job.cancel() shouldBe true
-      await(job.finished) shouldBe Cancelled
+      await(listener.ended) shouldBe Cancelled
       assert(task.wasInterrupted)
       assert(reports < maxReports)
-      await(job.done) shouldBe Cancelled
       // the report that noticed the cancel got its message through, and none came after it:
       val received = listener.messages
       received shouldBe (0 until received.size).map(i => s"r$i").toList
@@ -451,18 +451,16 @@ class JobEngineTests extends AnyWordSpec with Matchers {
         job.cancel() shouldBe true
         awaitLatch(tearingDown)
         Thread.sleep(300)
-        assert(!job.finished.isCompleted, "the job had finished although its teardown was still running")
-        assert(!job.done.isCompleted)
+        // the job has not ended, because its teardown is still running:
         listener.outcomes shouldBe empty
         server.countedVerificationJobs shouldBe 1
         server.submitVerification(worker[Unit](Seq("rejected"), ()), new Recorder[Unit]) shouldBe None
       } finally {
         task.release.countDown()
       }
-      await(job.finished) shouldBe Cancelled
+      await(listener.ended) shouldBe Cancelled
       val next = server.submitVerification(worker[Unit](Seq("admitted"), ()), new Recorder[Unit])
       next should not be None
-      await(job.done) shouldBe Cancelled
       listener.messages shouldBe List("before")
     }
 
@@ -475,7 +473,7 @@ class JobEngineTests extends AnyWordSpec with Matchers {
         val job = server.submitVerification(task, listener).get
 
         job.cancel() shouldBe true
-        await(job.done) shouldBe Cancelled
+        await(listener.ended) shouldBe Cancelled
         listener.messages shouldBe Nil
         listener.outcomes.asScala.toList shouldBe List(Cancelled)
         server.countedVerificationJobs shouldBe 0
@@ -486,16 +484,18 @@ class JobEngineTests extends AnyWordSpec with Matchers {
     }
 
     "not be cancelled by `cancel` once it has ended, or a second time" in withServer() { server =>
-      val ended = server.submitVerification(worker[Unit](Seq("m1"), ()), new Recorder[Unit]).get
-      await(ended.done) shouldBe Completed(())
+      val endedListener = new Recorder[Unit]
+      val ended = server.submitVerification(worker[Unit](Seq("m1"), ()), endedListener).get
+      await(endedListener.ended) shouldBe Completed(())
       ended.cancel() shouldBe false
 
       val task = blockedTask()
-      val running = server.submitVerification(task, new Recorder[Unit]).get
+      val runningListener = new Recorder[Unit]
+      val running = server.submitVerification(task, runningListener).get
       awaitLatch(task.started)
       running.cancel() shouldBe true
       running.cancel() shouldBe false
-      await(running.done) shouldBe Cancelled
+      await(runningListener.ended) shouldBe Cancelled
       running.cancel() shouldBe false
     }
 
@@ -506,7 +506,7 @@ class JobEngineTests extends AnyWordSpec with Matchers {
       awaitLatch(task.started)
 
       job.cancel() shouldBe true
-      await(job.done) shouldBe Cancelled
+      await(listener.ended) shouldBe Cancelled
       listener.messages shouldBe List("a1")
       assert(task.wasInterrupted)
     }
@@ -516,15 +516,15 @@ class JobEngineTests extends AnyWordSpec with Matchers {
       val astTask = worker[Option[String]](Seq("a1", "a2"), Some("program"), blockAfter = Some(1))
       val verListener = new Recorder[Unit]
       val astListener = new Recorder[Option[String]]
-      val ver = server.submitVerification(verTask, verListener).get
-      val ast = server.submitAst(astTask, astListener).get
+      server.submitVerification(verTask, verListener).get
+      server.submitAst(astTask, astListener).get
       awaitLatch(verTask.started)
       awaitLatch(astTask.started)
 
       await(server.stop()) shouldBe Nil
       assert(!server.isRunning)
-      await(ver.done) shouldBe Cancelled
-      await(ast.done) shouldBe Cancelled
+      await(verListener.ended) shouldBe Cancelled
+      await(astListener.ended) shouldBe Cancelled
       verListener.messages shouldBe List("v1")
       astListener.messages shouldBe List("a1")
       assert(verTask.wasInterrupted)
@@ -532,11 +532,12 @@ class JobEngineTests extends AnyWordSpec with Matchers {
     }
 
     "be refused with an exception after the server has been stopped" in withServer() { server =>
+      val ast = server.submitAst(worker[Option[String]](Nil, Some("program")), new Recorder[Option[String]]).get
       await(server.stop())
       val listener = new Recorder[Unit]
       an[IllegalStateException] should be thrownBy server.submitVerification(worker[Unit](Nil, ()), listener)
       an[IllegalStateException] should be thrownBy server.submitAst(worker[Option[String]](Nil, None), new Recorder[Option[String]])
-      an[IllegalStateException] should be thrownBy server.submitVerificationOf(Future.successful(Some("program")), _ => worker[Unit](Nil, ()), listener)
+      an[IllegalStateException] should be thrownBy server.submitVerificationOf(ast, _ => worker[Unit](Nil, ()), listener)
       listener.outcomes shouldBe empty
     }
 
@@ -546,10 +547,11 @@ class JobEngineTests extends AnyWordSpec with Matchers {
         t.say("first")
         try new CountDownLatch(1).await() catch { case _: InterruptedException => Thread.currentThread().interrupt() }
       })
-      val firstJob = server.submitVerification(first, new Recorder[Unit]).get
+      val firstListener = new Recorder[Unit]
+      val firstJob = server.submitVerification(first, firstListener).get
       awaitLatch(first.started)
       firstJob.cancel() shouldBe true
-      await(firstJob.done) shouldBe Cancelled
+      await(firstListener.ended) shouldBe Cancelled
 
       @volatile var flagAtStart = true
       val second = new ScriptedTask[Unit](t => {
@@ -558,28 +560,28 @@ class JobEngineTests extends AnyWordSpec with Matchers {
         t.say("second")
       })
       val listener = new Recorder[Unit]
-      await(server.submitVerification(second, listener).get.done) shouldBe Completed(())
+      server.submitVerification(second, listener).get
+      await(listener.ended) shouldBe Completed(())
       second.thread shouldBe first.thread
       flagAtStart shouldBe false
       listener.messages shouldBe List("second")
     }
 
-    "not leave the interrupt of its cancel to what reacts to its end on the same thread" in withServer() { server =>
-      // like a backend's teardown, this task returns with the interrupt flag of its thread set:
-      val task = new ScriptedTask[Unit](_ =>
-        try new CountDownLatch(1).await() catch { case _: InterruptedException => Thread.currentThread().interrupt() })
-      val job = server.submitVerification(task, new Recorder[Unit]).get
+    "not leave the interrupt flag that its task returned with to the job that starts with its result on the same thread" in withServer() { server =>
+      val task = new ScriptedTask[Option[String]](t => { t.release.await(); Thread.currentThread().interrupt(); Some("program") })
+      val ast = server.submitAst(task, new Recorder[Option[String]]).get
       val reaction = Promise[(Thread, Boolean)]()
-      // runs on the thread that completes `finished`, which is the job's:
-      job.finished.onComplete(_ =>
+      val listener = new Recorder[Unit]
+      // the task of the verification is made on the thread on which the task of the AST job returned:
+      server.submitVerificationOf(ast, _ => {
         reaction.success((Thread.currentThread(), Thread.currentThread().isInterrupted))
-      )(ExecutionContext.parasitic)
-      awaitLatch(task.started)
-      job.cancel() shouldBe true
+        worker[Unit](Nil, ())
+      }, listener).get
+      task.release.countDown()
       val (thread, interrupted) = await(reaction.future)
       thread shouldBe task.thread
       interrupted shouldBe false
-      await(job.done) shouldBe Cancelled
+      await(listener.ended) shouldBe Completed(())
     }
 
     "refuse a report that comes after its task has registered its end, as a job with a stream does" in withServer() { server =>
@@ -591,7 +593,8 @@ class JobEngineTests extends AnyWordSpec with Matchers {
         Some(s"$late, $secondEnd")
       })
       val listener = new Recorder[Option[String]]
-      await(server.submitAst(task, listener).get.done) shouldBe Completed(Some("IllegalStateException, IllegalStateException"))
+      server.submitAst(task, listener).get
+      await(listener.ended) shouldBe Completed(Some("IllegalStateException, IllegalStateException"))
       listener.messages shouldBe List("m1")
     }
   }
@@ -606,51 +609,62 @@ class JobEngineTests extends AnyWordSpec with Matchers {
     }
 
     "free its slot when it ends, also when it is an AST job" in withServer(maxActiveJobs = 1) { server =>
-      val first = server.submitAst(worker[Option[String]](Seq("a1"), Some("program")), new Recorder[Option[String]]).get
-      await(first.finished) shouldBe Completed(Some("program"))
+      val first = new Recorder[Option[String]]
+      server.submitAst(worker[Option[String]](Seq("a1"), Some("program")), first).get
+      await(first.ended) shouldBe Completed(Some("program"))
       server.countedAstJobs shouldBe 0
-      val second = server.submitAst(worker[Option[String]](Seq("a2"), Some("program")), new Recorder[Option[String]])
-      second should not be None
-      await(second.get.done) shouldBe Completed(Some("program"))
+      val second = new Recorder[Option[String]]
+      server.submitAst(worker[Option[String]](Seq("a2"), Some("program")), second) should not be None
+      await(second.ended) shouldBe Completed(Some("program"))
     }
   }
 
-  "A verification that is submitted before its program exists" should {
+  "A verification that is submitted with the AST job that constructs its program" should {
 
     "run on the program of the AST job once that is there" in withServer() { server =>
       val astTask = worker[Option[String]](Seq("a1"), Some("program"), blockAfter = Some(1))
       val ast = server.submitAst(astTask, new Recorder[Option[String]]).get
       @volatile var receivedAst: Option[String] = None
       val listener = new Recorder[Unit]
-      val ver = server.submitVerificationOf(Job.programOf(ast), program => {
+      server.submitVerificationOf(ast, program => {
         receivedAst = Some(program)
         worker[Unit](Seq("v1"), ())
       }, listener).get
       server.countedVerificationJobs shouldBe 1
       Thread.sleep(200)
-      assert(!ver.finished.isCompleted && receivedAst.isEmpty)
+      assert(listener.outcomes.isEmpty && receivedAst.isEmpty)
 
       astTask.release.countDown()
-      await(ver.done) shouldBe Completed(())
+      await(listener.ended) shouldBe Completed(())
       receivedAst shouldBe Some("program")
       // only its own messages:
       listener.messages shouldBe List("v1")
     }
 
-    "take no thread of the job pool while it waits" in withServer(poolSize = 1) { server =>
-      val waiting = server.submitVerificationOf(Promise[Option[String]]().future, _ => worker[Unit](Seq("v1"), ()), new Recorder[Unit]).get
-      // the pool's only thread is free for another job:
+    "take no thread of the job pool while it waits" in withServer(poolSize = 2) { server =>
+      // the AST job takes one of the pool's two threads:
+      val astTask = worker[Option[String]](Nil, Some("program"), blockAfter = Some(0))
+      val ast = server.submitAst(astTask, new Recorder[Option[String]]).get
+      awaitLatch(astTask.started)
+      val waitingListener = new Recorder[Unit]
+      val waiting = server.submitVerificationOf(ast, _ => worker[Unit](Seq("v1"), ()), waitingListener).get
+      // the other thread is free for another job:
       val listener = new Recorder[Unit]
-      await(server.submitVerification(worker[Unit](Seq("m1"), ()), listener).get.done) shouldBe Completed(())
+      server.submitVerification(worker[Unit](Seq("m1"), ()), listener).get
+      await(listener.ended) shouldBe Completed(())
       listener.messages shouldBe List("m1")
-      assert(!waiting.finished.isCompleted)
+      waitingListener.outcomes shouldBe empty
       waiting.cancel() shouldBe true
+      astTask.release.countDown()
     }
 
-    "run at once when the program is already there" in withServer() { server =>
+    "run at once when the AST job has ended with a program already" in withServer() { server =>
+      val astListener = new Recorder[Option[String]]
+      val ast = server.submitAst(worker[Option[String]](Nil, Some("program")), astListener).get
+      await(astListener.ended) shouldBe Completed(Some("program"))
       val listener = new Recorder[Unit]
-      val ver = server.submitVerificationOf(Future.successful(Some("program")), _ => worker[Unit](Seq("v1"), ()), listener).get
-      await(ver.done) shouldBe Completed(())
+      server.submitVerificationOf(ast, _ => worker[Unit](Seq("v1"), ()), listener).get
+      await(listener.ended) shouldBe Completed(())
       listener.messages shouldBe List("v1")
     }
 
@@ -658,11 +672,11 @@ class JobEngineTests extends AnyWordSpec with Matchers {
       val ast = server.submitAst(worker[Option[String]](Seq("parse error"), None), new Recorder[Option[String]]).get
       @volatile var taskCreated = false
       val listener = new Recorder[Unit]
-      val ver = server.submitVerificationOf(Job.programOf(ast), _ => {
+      server.submitVerificationOf(ast, _ => {
         taskCreated = true
         worker[Unit](Seq("v1"), ())
       }, listener).get
-      await(ver.done) shouldBe Completed(())
+      await(listener.ended) shouldBe Completed(())
       listener.messages shouldBe Nil
       assert(!taskCreated)
       server.countedVerificationJobs shouldBe 0
@@ -670,15 +684,16 @@ class JobEngineTests extends AnyWordSpec with Matchers {
 
     "end as failed when the AST job threw" in withServer() { server =>
       val crash = new IllegalStateException("the parser crashed")
-      val ast = server.submitAst(new ScriptedTask[Option[String]](_ => throw crash), new Recorder[Option[String]]).get
+      val astListener = new Recorder[Option[String]]
+      val ast = server.submitAst(new ScriptedTask[Option[String]](_ => throw crash), astListener).get
       @volatile var taskCreated = false
       val listener = new Recorder[Unit]
-      val ver = server.submitVerificationOf(Job.programOf(ast), _ => {
+      server.submitVerificationOf(ast, _ => {
         taskCreated = true
         worker[Unit](Seq("v1"), ())
       }, listener).get
-      await(ast.done) shouldBe Failed(crash)
-      await(ver.done) shouldBe Failed(crash)
+      await(astListener.ended) shouldBe Failed(crash)
+      await(listener.ended) shouldBe Failed(crash)
       listener.messages shouldBe Nil
       assert(!taskCreated)
       server.countedVerificationJobs shouldBe 0
@@ -686,18 +701,19 @@ class JobEngineTests extends AnyWordSpec with Matchers {
 
     "end as cancelled when the AST job is cancelled" in withServer() { server =>
       val astTask = worker[Option[String]](Seq("a1"), Some("program"), blockAfter = Some(1))
-      val ast = server.submitAst(astTask, new Recorder[Option[String]]).get
+      val astListener = new Recorder[Option[String]]
+      val ast = server.submitAst(astTask, astListener).get
       @volatile var taskCreated = false
       val listener = new Recorder[Unit]
-      val ver = server.submitVerificationOf(Job.programOf(ast), _ => {
+      val ver = server.submitVerificationOf(ast, _ => {
         taskCreated = true
         worker[Unit](Seq("v1"), ())
       }, listener).get
       awaitLatch(astTask.started)
 
       ast.cancel() shouldBe true
-      await(ast.done) shouldBe Cancelled
-      await(ver.done) shouldBe Cancelled
+      await(astListener.ended) shouldBe Cancelled
+      await(listener.ended) shouldBe Cancelled
       listener.messages shouldBe Nil
       listener.outcomes.asScala.toList shouldBe List(Cancelled)
       assert(!taskCreated)
@@ -706,40 +722,49 @@ class JobEngineTests extends AnyWordSpec with Matchers {
     }
 
     "end as cancelled at once when it is cancelled itself, and ignore the program that comes later" in withServer() { server =>
-      val program = Promise[Option[String]]()
+      val astTask = worker[Option[String]](Nil, Some("program"), blockAfter = Some(0))
+      val astListener = new Recorder[Option[String]]
+      val ast = server.submitAst(astTask, astListener).get
       @volatile var taskCreated = false
       val listener = new Recorder[Unit]
-      val ver = server.submitVerificationOf(program.future, _ => {
+      val ver = server.submitVerificationOf(ast, _ => {
         taskCreated = true
         worker[Unit](Seq("v1"), ())
       }, listener).get
       server.countedVerificationJobs shouldBe 1
 
       ver.cancel() shouldBe true
-      await(ver.done) shouldBe Cancelled
+      await(listener.ended) shouldBe Cancelled
       server.countedVerificationJobs shouldBe 0
-      program.success(Some("program"))
+      astTask.release.countDown()
+      await(astListener.ended) shouldBe Completed(Some("program"))
       Thread.sleep(200)
       assert(!taskCreated)
       listener.outcomes.asScala.toList shouldBe List(Cancelled)
     }
 
     "end as cancelled when it is still waiting as the server is stopped" in withServer() { server =>
+      val astTask = worker[Option[String]](Nil, Some("program"), blockAfter = Some(0))
+      val ast = server.submitAst(astTask, new Recorder[Option[String]]).get
+      awaitLatch(astTask.started)
       val listener = new Recorder[Unit]
-      val ver = server.submitVerificationOf(Promise[Option[String]]().future, _ => worker[Unit](Seq("v1"), ()), listener).get
+      server.submitVerificationOf(ast, _ => worker[Unit](Seq("v1"), ()), listener).get
       await(server.stop()) shouldBe Nil
-      await(ver.done) shouldBe Cancelled
+      await(listener.ended) shouldBe Cancelled
     }
 
     "end as failed when the thread pool refuses its task as the program arrives" in withPool() { context =>
       val server = new TestJobServer(3)(context)
       await(server.start())
-      val program = Promise[Option[String]]()
+      val astTask = worker[Option[String]](Nil, Some("program"), blockAfter = Some(0))
+      val ast = server.submitAst(astTask, new Recorder[Option[String]]).get
+      awaitLatch(astTask.started)
       val listener = new Recorder[Unit]
-      val ver = server.submitVerificationOf(program.future, _ => worker[Unit](Seq("v1"), ()), listener).get
+      server.submitVerificationOf(ast, _ => worker[Unit](Seq("v1"), ()), listener).get
+      // the pool lets the task of the AST job run on and takes no new one:
       context.executorService.shutdown()
-      program.success(Some("program"))
-      val outcome = await(ver.done)
+      astTask.release.countDown()
+      val outcome = await(listener.ended)
       outcome shouldBe a[Failed]
       outcome.asInstanceOf[Failed].cause shouldBe a[RejectedExecutionException]
       listener.messages shouldBe Nil
@@ -759,33 +784,18 @@ class JobEngineTests extends AnyWordSpec with Matchers {
         admitted.size shouldBe 1
         server.countedVerificationJobs shouldBe 1
         tasks.foreach(_.release.countDown())
-        await(admitted.head.finished)
-        server.countedVerificationJobs shouldBe 0
+        eventually(server.countedVerificationJobs == 0)
       }
     }
 
     "be free for a submission that the listener makes when it is told the end" in withServer(maxActiveJobs = 1) { server =>
       val listener = new Recorder[Unit]
+      val nextListener = new Recorder[Unit]
       val next = Promise[Option[Job[Unit]]]()
-      listener.onEnd = _ => next.complete(Try(server.submitVerification(worker[Unit](Seq("next"), ()), new Recorder[Unit])))
+      listener.onEnd = _ => next.complete(Try(server.submitVerification(worker[Unit](Seq("next"), ()), nextListener)))
       server.submitVerification(worker[Unit](Seq("m1"), ()), listener).get
-      val admitted = await(next.future)
-      admitted should not be None
-      await(admitted.get.done) shouldBe Completed(())
-    }
-
-    "be free for a submission that is made the moment `finished` completes" in withServer(maxActiveJobs = 1) { server =>
-      val task = worker[Unit](Seq("m1"), (), blockAfter = Some(1))
-      val job = server.submitVerification(task, new Recorder[Unit]).get
-      val next = Promise[Option[Job[Unit]]]()
-      // runs on the thread that completes `finished`:
-      job.finished.onComplete(_ =>
-        next.complete(Try(server.submitVerification(worker[Unit](Seq("next"), ()), new Recorder[Unit])))
-      )(ExecutionContext.parasitic)
-      task.release.countDown()
-      val admitted = await(next.future)
-      admitted should not be None
-      await(admitted.get.done) shouldBe Completed(())
+      await(next.future) should not be None
+      await(nextListener.ended) shouldBe Completed(())
     }
   }
 
@@ -794,8 +804,8 @@ class JobEngineTests extends AnyWordSpec with Matchers {
     "be reported when its task throws" in withServer() { server =>
       val crash = new IllegalArgumentException("the task crashed")
       val listener = new Recorder[Unit]
-      val job = server.submitVerification(new ScriptedTask[Unit](t => { t.say("m1"); throw crash }), listener).get
-      await(job.done) shouldBe Failed(crash)
+      server.submitVerification(new ScriptedTask[Unit](t => { t.say("m1"); throw crash }), listener).get
+      await(listener.ended) shouldBe Failed(crash)
       listener.messages shouldBe List("m1")
       listener.outcomes.asScala.toList shouldBe List(Failed(crash))
       server.countedVerificationJobs shouldBe 0
@@ -810,7 +820,8 @@ class JobEngineTests extends AnyWordSpec with Matchers {
             t.end(success = false) // throws
         }
       })
-      val outcome = await(server.submitVerification(task, listener).get.done)
+      server.submitVerification(task, listener).get
+      val outcome = await(listener.ended)
       outcome shouldBe a[Failed]
       outcome.asInstanceOf[Failed].cause shouldBe an[IllegalStateException]
       listener.outcomes.size shouldBe 1
@@ -820,25 +831,29 @@ class JobEngineTests extends AnyWordSpec with Matchers {
     "be reported when its task throws an `Error`" in withServer() { server =>
       Seq(new AssertionError("thrown by a test"), new LinkageError("thrown by a test")).foreach { error =>
         val listener = new Recorder[Unit]
-        val job = server.submitVerification(new ScriptedTask[Unit](_ => throw error), listener).get
-        await(job.done) shouldBe Failed(error)
+        server.submitVerification(new ScriptedTask[Unit](_ => throw error), listener).get
+        await(listener.ended) shouldBe Failed(error)
         listener.outcomes.asScala.toList shouldBe List(Failed(error))
       }
       server.countedVerificationJobs shouldBe 0
       // the pool's thread is still usable:
-      await(server.submitVerification(worker[Unit](Seq("m1"), ()), new Recorder[Unit]).get.done) shouldBe Completed(())
+      val listener = new Recorder[Unit]
+      server.submitVerification(worker[Unit](Seq("m1"), ()), listener).get
+      await(listener.ended) shouldBe Completed(())
     }
 
     "be reported when its task returns with the interrupt flag of its thread set" in withServer(poolSize = 1) { server =>
       val listener = new Recorder[Unit]
       val task = new ScriptedTask[Unit](t => { t.say("m1"); Thread.currentThread().interrupt() })
-      val job = server.submitVerification(task, listener).get
-      await(job.done) shouldBe Completed(())
+      server.submitVerification(task, listener).get
+      await(listener.ended) shouldBe Completed(())
       listener.messages shouldBe List("m1")
 
       @volatile var flagAtStart = true
       val next = new ScriptedTask[Unit](_ => flagAtStart = Thread.currentThread().isInterrupted)
-      await(server.submitVerification(next, new Recorder[Unit]).get.done) shouldBe Completed(())
+      val nextListener = new Recorder[Unit]
+      server.submitVerification(next, nextListener).get
+      await(nextListener.ended) shouldBe Completed(())
       next.thread shouldBe task.thread
       flagAtStart shouldBe false
     }
@@ -862,8 +877,8 @@ class JobEngineTests extends AnyWordSpec with Matchers {
           while (accepted.get() < 100) Thread.onSpinWait()
         })
         val listener = new Recorder[Unit]
-        val job = server.submitVerification(task, listener).get
-        await(job.done) shouldBe Completed(())
+        server.submitVerification(task, listener).get
+        await(listener.ended) shouldBe Completed(())
         await(refusal.future) shouldBe an[IllegalStateException]
         listener.late shouldBe empty
         listener.messages shouldBe (0 until accepted.get()).map(i => s"x$i").toList
@@ -883,12 +898,11 @@ class JobEngineTests extends AnyWordSpec with Matchers {
         val spinUntil = System.nanoTime() + random.nextInt(150000)
         while (System.nanoTime() < spinUntil) Thread.onSpinWait()
         val cancelled = job.cancel()
-        val outcome = await(job.done)
+        val outcome = await(listener.ended)
         if (cancelled) cancelledRuns += 1
         withClue(s"run $i: `cancel` returned $cancelled and the outcome was $outcome. ") {
           (outcome == Cancelled) shouldBe cancelled
           if (!cancelled) outcome shouldBe Completed(())
-          await(job.finished) shouldBe outcome
           listener.outcomes.asScala.toList shouldBe List(outcome)
           server.countedVerificationJobs shouldBe 0
         }
@@ -908,26 +922,27 @@ class JobEngineTests extends AnyWordSpec with Matchers {
       val waiting = new CountDownLatch(1)
       val stuck = teardownTask(waiting)
       val prompt = blockedTask()
-      val stuckJob = engine.submit(JobKind.Verification, stuck, new Recorder[Unit]).get
-      val promptJob = engine.submit(JobKind.Verification, prompt, new Recorder[Unit]).get
+      val (stuckListener, promptListener) = (new Recorder[Unit], new Recorder[Unit])
+      val stuckJob = engine.submit(JobKind.Verification, stuck, stuckListener).get
+      val promptJob = engine.submit(JobKind.Verification, prompt, promptListener).get
       awaitLatch(waiting)
       awaitLatch(prompt.started)
       try {
         stuckJob.cancel() shouldBe true
         promptJob.cancel() shouldBe true
         warnings shouldBe empty
-        await(promptJob.done) shouldBe Cancelled
+        await(promptListener.ended) shouldBe Cancelled
         eventually(!warnings.isEmpty)
         Thread.sleep(500)
         warnings.asScala.toList shouldBe
           List("ver_id_0 was cancelled 300 milliseconds ago and its task has not returned. It keeps its thread of the job pool until it does.")
         // the job is not over:
-        assert(!stuckJob.finished.isCompleted)
+        stuckListener.outcomes shouldBe empty
         engine.activeJobs(JobKind.Verification) shouldBe 1
       } finally {
         stuck.release.countDown()
       }
-      await(stuckJob.done) shouldBe Cancelled
+      await(stuckListener.ended) shouldBe Cancelled
       engine.stop()
     }
   }
@@ -945,8 +960,8 @@ class JobEngineTests extends AnyWordSpec with Matchers {
         case _ =>
       }
       listener.onEnd = _ => throw new IllegalArgumentException("thrown by a test")
-      val job = engine.submit(JobKind.Verification, worker[Unit](Seq("m1", "m2", "m3", "m4"), ()), listener).get
-      await(job.done) shouldBe Completed(())
+      engine.submit(JobKind.Verification, worker[Unit](Seq("m1", "m2", "m3", "m4"), ()), listener).get
+      await(listener.ended) shouldBe Completed(())
       listener.messages shouldBe List("m1", "m2", "m3", "m4")
       listener.outcomes.asScala.toList shouldBe List(Completed(()))
       failures.asScala.toList.map(_.getClass.getSimpleName) shouldBe
@@ -956,8 +971,8 @@ class JobEngineTests extends AnyWordSpec with Matchers {
     "get the messages and the end that follow when it returns with the interrupt flag of its thread set" in withServer() { server =>
       val listener = new Recorder[Unit]
       listener.onEachMessage = _ => Thread.currentThread().interrupt()
-      val job = server.submitVerification(worker[Unit](Seq("m1", "m2", "m3"), ()), listener).get
-      await(job.done) shouldBe Completed(())
+      server.submitVerification(worker[Unit](Seq("m1", "m2", "m3"), ()), listener).get
+      await(listener.ended) shouldBe Completed(())
       listener.messages shouldBe List("m1", "m2", "m3")
       listener.outcomes.asScala.toList shouldBe List(Completed(()))
     }
@@ -987,12 +1002,14 @@ class JobEngineTests extends AnyWordSpec with Matchers {
         await(server.start())
         val engine = server.jobEngine
         val task = blockedTask()
-        val (submitted, stopped) = atOnce(server.submitVerification(task, new Recorder[Unit]), server.stop())
+        val listener = new Recorder[Unit]
+        val (submitted, stopped) = atOnce(server.submitVerification(task, listener), server.stop())
         await(stopped.get) shouldBe Nil
         if (submitted.isFailure) {
           submitted.failed.get shouldBe an[IllegalStateException]
         } else {
-          await(submitted.get.get.done) shouldBe Cancelled
+          submitted.get should not be None
+          await(listener.ended) shouldBe Cancelled
         }
         engine.activeJobs(JobKind.Verification) shouldBe 0
         task
@@ -1007,12 +1024,13 @@ class JobEngineTests extends AnyWordSpec with Matchers {
     "refuse a submission that had passed the server's check when `stop` came" in withServer() { server =>
       // what such a submission holds:
       val engine = server.jobEngine
+      val ast = server.submitAst(worker[Option[String]](Nil, Some("program")), new Recorder[Option[String]]).get
       await(server.stop())
       val listener = new Recorder[Unit]
       an[IllegalStateException] should be thrownBy
         engine.submit(JobKind.Verification, worker[Unit](Seq("m1"), ()), listener)
       an[IllegalStateException] should be thrownBy
-        engine.submitWaiting(JobKind.Verification, Future.successful(Some("program")), (_: String) => worker[Unit](Nil, ()), (), listener)
+        engine.submitAfter(JobKind.Verification, ast, (_: String) => worker[Unit](Nil, ()), (), listener)
       engine.activeJobs(JobKind.Verification) shouldBe 0
       Thread.sleep(100)
       listener.messages shouldBe Nil
@@ -1024,12 +1042,13 @@ class JobEngineTests extends AnyWordSpec with Matchers {
         val server = new TestJobServer(3)(context)
         await(server.start())
         val task = blockedTask()
-        val job = server.submitVerification(task, new Recorder[Unit]).get
+        val listener = new Recorder[Unit]
+        val job = server.submitVerification(task, listener).get
         awaitLatch(task.started)
         val engine = server.jobEngine
         val (_, stopped) = atOnce(job.cancel(), server.stop())
         await(stopped.get) shouldBe Nil
-        await(job.done) shouldBe Cancelled
+        await(listener.ended) shouldBe Cancelled
         engine.activeJobs(JobKind.Verification) shouldBe 0
       }
     }
@@ -1039,12 +1058,13 @@ class JobEngineTests extends AnyWordSpec with Matchers {
       val astTask = worker[Option[String]](Seq("a1"), Some("program"))
       val stopped = try {
         // the pool has no thread for the task of the AST job:
-        val ast = server.submitAst(astTask, new Recorder[Option[String]]).get
-        val ver = server.submitVerificationOf(Job.programOf(ast), _ => worker[Unit](Seq("v1"), ()), new Recorder[Unit]).get
+        val (astListener, verListener) = (new Recorder[Option[String]], new Recorder[Unit])
+        val ast = server.submitAst(astTask, astListener).get
+        server.submitVerificationOf(ast, _ => worker[Unit](Seq("v1"), ()), verListener).get
 
         val stopped = server.stop()
-        await(ast.done) shouldBe Cancelled
-        await(ver.done) shouldBe Cancelled
+        await(astListener.ended) shouldBe Cancelled
+        await(verListener.ended) shouldBe Cancelled
         stopped
       } finally {
         free.countDown()
@@ -1056,16 +1076,17 @@ class JobEngineTests extends AnyWordSpec with Matchers {
     "not wait for a task that does not return, and throw when it is called again" in withServer() { server =>
       val waiting = new CountDownLatch(1)
       val task = teardownTask(waiting)
-      val job = server.submitVerification(task, new Recorder[Unit]).get
+      val listener = new Recorder[Unit]
+      server.submitVerification(task, listener).get
       awaitLatch(waiting)
       try {
         await(server.stop()) shouldBe Nil
-        assert(!job.finished.isCompleted)
+        listener.outcomes shouldBe empty
         an[IllegalStateException] should be thrownBy server.stop()
       } finally {
         task.release.countDown()
       }
-      await(job.done) shouldBe Cancelled
+      await(listener.ended) shouldBe Cancelled
     }
 
     "throw on a server that was never started" in withPool() { context =>
@@ -1077,13 +1098,14 @@ class JobEngineTests extends AnyWordSpec with Matchers {
       val withStream = blockedTask()
       val stream = server.streamOfVerification(withStream)
       val withListener = blockedTask()
-      val job = server.submitVerification(withListener, new Recorder[Unit]).get
+      val listener = new Recorder[Unit]
+      server.submitVerification(withListener, listener).get
       awaitLatch(withStream.started)
       awaitLatch(withListener.started)
 
       await(server.stop())
       await(stream) shouldBe List("before")
-      await(job.done) shouldBe Cancelled
+      await(listener.ended) shouldBe Cancelled
     }
   }
 
@@ -1110,21 +1132,24 @@ class JobEngineTests extends AnyWordSpec with Matchers {
       val first = new TestJobServer(3)(context)
       await(first.start())
       val task = blockedTask()
-      val cancelledByStop = first.submitVerification(task, new Recorder[Unit]).get
+      val cancelledByStop = new Recorder[Unit]
+      first.submitVerification(task, cancelledByStop).get
       awaitLatch(task.started)
       await(first.stop())
-      await(cancelledByStop.done) shouldBe Cancelled
+      await(cancelledByStop.ended) shouldBe Cancelled
 
       val second = new TestJobServer(3)(context)
       await(second.start())
       val listener = new Recorder[Unit]
-      await(second.submitVerification(worker[Unit](Seq("m1"), ()), listener).get.done) shouldBe Completed(())
+      second.submitVerification(worker[Unit](Seq("m1"), ()), listener).get
+      await(listener.ended) shouldBe Completed(())
       listener.messages shouldBe List("m1")
       await(second.stop())
 
       await(first.start())
       val again = new Recorder[Unit]
-      await(first.submitVerification(worker[Unit](Seq("m2"), ()), again).get.done) shouldBe Completed(())
+      first.submitVerification(worker[Unit](Seq("m2"), ()), again).get
+      await(again.ended) shouldBe Completed(())
       again.messages shouldBe List("m2")
       await(first.stop()) shouldBe Nil
     }

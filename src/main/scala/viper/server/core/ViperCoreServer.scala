@@ -177,19 +177,19 @@ abstract class ViperCoreServer(val config: ViperConfig)(implicit val executor: V
     logged(jobEngine.submit(JobKind.Verification, task, listener), logger)
   }
 
-  /** Verifies the program that `program` yields, e.g. the one that an AST job constructs (see
-    * `Job.programOf`). The job is accepted or refused in this call, and from then on it holds its
-    * slot and can be cancelled. It starts when the program is there. It ends as `Completed`
-    * without having reported anything if there is none, as `Failed` if `program` fails, and as
-    * `Cancelled` if `program` is the result of a job that was cancelled.
+  /** Verifies the program that the AST job `parse` constructs. The job is accepted or refused in
+    * this call, and from then on it holds its slot and can be cancelled. It starts when the
+    * parser has returned a program. It ends as `Completed` without having reported anything if
+    * the parser returned none, as `Failed` if the parser threw, and as `Cancelled` if `parse` was
+    * cancelled.
     */
-  def verify(programId: String, backend_config: ViperBackendConfig, program: Future[Option[Program]], listener: JobListener[Unit],
+  def verify(programId: String, backend_config: ViperBackendConfig, parse: Job[Option[Program]], listener: JobListener[Unit],
              localLogger: Option[Logger]): Option[Job[Unit]] = {
-    require(program != null && backend_config != null)
+    require(parse != null && backend_config != null)
     val logger = combineLoggers(localLogger)
     val args = backend_config.toList
     val mkTask = (p: Program) => new VerificationWorker(args, programId, p, logger, config)(executor)
-    logged(jobEngine.submitWaiting(JobKind.Verification, program, mkTask, (), listener), logger)
+    logged(jobEngine.submitAfter(JobKind.Verification, parse, mkTask, (), listener), logger)
   }
 
   private def logged(job: Option[Job[Unit]], logger: Logger): Option[Job[Unit]] = {

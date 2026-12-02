@@ -18,7 +18,7 @@ import viper.silver.ast.Program
 import viper.silver.reporter.{Message, OverallFailureMessage, OverallSuccessMessage}
 
 import scala.concurrent.duration._
-import scala.concurrent.{Await, Future}
+import scala.concurrent.{Await, Future, Promise}
 import scala.jdk.CollectionConverters._
 import scala.util.Try
 
@@ -39,10 +39,13 @@ class CoreServerJobTests extends AnyWordSpec with Matchers {
   private class Collector[R] extends JobListener[R] {
     private val received = new ConcurrentLinkedQueue[Message]()
     private val ends = new ConcurrentLinkedQueue[JobOutcome[R]]()
+    private val endedPromise = Promise[JobOutcome[R]]()
     override def onMessage(msg: Message): Unit = received.add(msg)
-    override def onDone(outcome: JobOutcome[R]): Unit = ends.add(outcome)
+    override def onDone(outcome: JobOutcome[R]): Unit = { ends.add(outcome); endedPromise.success(outcome) }
     def messages: List[Message] = received.asScala.toList
     def outcomes: List[JobOutcome[R]] = ends.asScala.toList
+    /** how the job ended, once this listener has been told */
+    def ended: Future[JobOutcome[R]] = endedPromise.future
   }
 
   private def withServer(test: ViperCoreServer => Unit): Unit = {
@@ -63,7 +66,7 @@ class CoreServerJobTests extends AnyWordSpec with Matchers {
   private def parseAndVerify(server: ViperCoreServer, file: String, parseListener: Collector[Option[Program]],
                              listener: Collector[Unit], backend: SiliconConfig = silicon): (Job[Option[Program]], Job[Unit]) = {
     val parse = server.requestAst(file, backend, parseListener, None, None).get
-    val verification = server.verify(file, backend, Job.programOf(parse), listener, None).get
+    val verification = server.verify(file, backend, parse, listener, None).get
     (parse, verification)
   }
 
@@ -72,9 +75,9 @@ class CoreServerJobTests extends AnyWordSpec with Matchers {
     "parse a file and verify the program with Silicon" in withServer { server =>
       val parseListener = new Collector[Option[Program]]
       val listener = new Collector[Unit]
-      val (parse, verification) = parseAndVerify(server, correctFile, parseListener, listener)
-      await(verification.done) shouldBe Completed(())
-      await(parse.done) shouldBe a[Completed[_]]
+      parseAndVerify(server, correctFile, parseListener, listener)
+      await(listener.ended) shouldBe Completed(())
+      await(parseListener.ended) shouldBe a[Completed[_]]
       parseListener.outcomes.head.asInstanceOf[Completed[Option[Program]]].result should not be None
       parseListener.messages should not be empty
       listener.messages.last shouldBe an[OverallSuccessMessage]
@@ -86,35 +89,37 @@ class CoreServerJobTests extends AnyWordSpec with Matchers {
 
     "report the errors of a program that does not verify, and complete" in withServer { server =>
       val listener = new Collector[Unit]
-      val (_, verification) = parseAndVerify(server, failingFile, new Collector[Option[Program]], listener)
-      await(verification.done) shouldBe Completed(())
+      parseAndVerify(server, failingFile, new Collector[Option[Program]], listener)
+      await(listener.ended) shouldBe Completed(())
       listener.messages.last shouldBe an[OverallFailureMessage]
     }
 
     "verify a program that the caller has already" in withServer { server =>
-      val parse = server.requestAst(correctFile, silicon, new Collector[Option[Program]], None, None).get
-      val program = await(parse.finished).asInstanceOf[Completed[Option[Program]]].result.get
+      val parseListener = new Collector[Option[Program]]
+      server.requestAst(correctFile, silicon, parseListener, None, None).get
+      val program = await(parseListener.ended).asInstanceOf[Completed[Option[Program]]].result.get
       val listener = new Collector[Unit]
-      val verification = server.verify(correctFile, silicon, program, listener, None).get
-      await(verification.done) shouldBe Completed(())
+      server.verify(correctFile, silicon, program, listener, None).get
+      await(listener.ended) shouldBe Completed(())
       listener.messages.last shouldBe an[OverallSuccessMessage]
     }
 
     "end the verification of a file with a syntax error without a message" in withServer { server =>
       val parseListener = new Collector[Option[Program]]
       val listener = new Collector[Unit]
-      val (parse, verification) = parseAndVerify(server, parseErrorFile, parseListener, listener)
-      await(parse.done) shouldBe Completed(None)
-      await(verification.done) shouldBe Completed(())
+      parseAndVerify(server, parseErrorFile, parseListener, listener)
+      await(parseListener.ended) shouldBe Completed(None)
+      await(listener.ended) shouldBe Completed(())
       parseListener.messages should not be empty
       listener.messages shouldBe Nil
     }
 
     "end the parse and the verification of a file that does not exist as failed" in withServer { server =>
       val listener = new Collector[Unit]
-      val (parse, verification) = parseAndVerify(server, "src/test/resources/viper/no_such_file.vpr", new Collector[Option[Program]], listener)
-      await(parse.done) shouldBe Failed(ViperFileNotFoundException)
-      await(verification.done) shouldBe Failed(ViperFileNotFoundException)
+      val parseListener = new Collector[Option[Program]]
+      parseAndVerify(server, "src/test/resources/viper/no_such_file.vpr", parseListener, listener)
+      await(parseListener.ended) shouldBe Failed(ViperFileNotFoundException)
+      await(listener.ended) shouldBe Failed(ViperFileNotFoundException)
       listener.messages shouldBe Nil
     }
 
@@ -123,18 +128,19 @@ class CoreServerJobTests extends AnyWordSpec with Matchers {
       // it as a verification failure, so the cancelled verification ends without a verdict
       val backend = SiliconConfig(List("--disableCaching", "--disableCatchingExceptions"))
       val listener = new Collector[Unit]
-      val (parse, verification) = parseAndVerify(server, longRunningFile, new Collector[Option[Program]], listener, backend)
-      await(parse.finished) shouldBe a[Completed[_]]
+      val parseListener = new Collector[Option[Program]]
+      val (_, verification) = parseAndVerify(server, longRunningFile, parseListener, listener, backend)
+      await(parseListener.ended) shouldBe a[Completed[_]]
       Thread.sleep(1500) // Silicon is at work
-      assert(!verification.finished.isCompleted, "the verification of the long-running file had ended after 1.5 s")
+      assert(listener.outcomes.isEmpty, "the verification of the long-running file had ended after 1.5 s")
 
       verification.cancel() shouldBe true
-      await(verification.done) shouldBe Cancelled
+      await(listener.ended) shouldBe Cancelled
       listener.messages.exists(m => m.isInstanceOf[OverallSuccessMessage] || m.isInstanceOf[OverallFailureMessage]) shouldBe false
 
       val next = new Collector[Unit]
-      val (_, nextVerification) = parseAndVerify(server, correctFile, new Collector[Option[Program]], next)
-      await(nextVerification.done) shouldBe Completed(())
+      parseAndVerify(server, correctFile, new Collector[Option[Program]], next)
+      await(next.ended) shouldBe Completed(())
       next.messages.last shouldBe an[OverallSuccessMessage]
     }
   }

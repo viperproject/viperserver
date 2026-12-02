@@ -29,14 +29,8 @@ import viper.silver.ast.LineColumnPosition
 /** a parse of a file and the relay that its job reports to */
 case class Parse(job: Job[Option[Program]], relay: Relay) {
 
-  /** true once the parse has thrown; such a parse is not used for a verification again */
-  def threw: Boolean = job.finished.value.exists(_.toOption.exists(_.isInstanceOf[JobOutcome.Failed]))
-
-  /** The program of this parse for the verification that follows it (see `Job.programOf`). It is
-    * passed on as soon as the parser has returned, while the relay may still be storing the parse
-    * result.
-    */
-  def program: Future[Option[Program]] = Job.programOf(job.finished)
+  /** true once the relay has been told that the parse threw; such a parse is not used for a verification again */
+  def threw: Boolean = relay.ended.value.exists(_.toOption.exists(_.isInstanceOf[JobOutcome.Failed]))
 }
 
 /** a verification of a file, the relay that its job reports to, and the parse it takes its program from */
@@ -114,7 +108,7 @@ trait VerificationManager extends ManagesLeaf {
     if (neverParsed) {
       runParseTypecheck(content)
     }
-    // `futureAst` completes when the parser has returned, which is not when the relay has stored the parse result
+    // `futureAst` completes when the relay has stored the parse result
     val future = futureAst.getOrElse(Future.successful(()))
     future.map(_ => this.synchronized(f))
   }
@@ -157,7 +151,7 @@ trait VerificationManager extends ManagesLeaf {
   }
 
   /** Stops the verification of this file, if there is one, without waiting for it to end. The
-    * returned future completes when the parse of the stopped run has returned, or five seconds
+    * returned future completes when the parse of the stopped run is over, or five seconds
     * after the stop: until then no other parse should start, because two parses that overlap
     * can exchange errors.
     */
@@ -178,7 +172,7 @@ trait VerificationManager extends ManagesLeaf {
         lastSuccess = Aborted
         // the parser takes no notice of the cancel, and the wait for it is limited, as it always was
         val parseReturned = Promise[Unit]()
-        run.parse.job.finished.onComplete(_ => parseReturned.trySuccess(()))
+        run.parse.relay.ended.onComplete(_ => parseReturned.trySuccess(()))
         JobEngine.after(JobEngine.defaultLimit)(parseReturned.trySuccess(()))
         futureCancel = Some(parseReturned.future)
         handler.clearWaitingOn()
@@ -230,27 +224,19 @@ trait VerificationManager extends ManagesLeaf {
   }
 
   /** Books the verification of the program that `parse` yields; false if the server is busy. The
-    * job is submitted before this file is reset for it. It is therefore given a program of its
-    * own that is there only after the reset, so that it cannot report earlier.
+    * verification reports from its first moment, so the file's old verification results are
+    * cleared before it is submitted: also when the server then turns out to be busy.
     */
   private def bookVerification(parse: Parse, backend: ViperBackendConfig, backendClassName: String): Boolean = {
-    val program = Promise[Option[Program]]()
-    val receiver = relay(Some(backendClassName), Some(parse.job))
-    coordinator.server.verifyAst(program.future, file.toString(), backend, receiver, Some(coordinator.localLogger)) match {
+    this.resetContainers(false)
+    this.resetDiagnostics(false)
+    errorCount = 0
+    diagnosticCount = 0
+    val receiver = relay(Some(backendClassName), Some(parse.relay))
+    coordinator.server.verifyAst(parse.job, file.toString(), backend, receiver, Some(coordinator.localLogger)) match {
       case Some(job) =>
-        try {
-          this.resetContainers(false)
-          this.resetDiagnostics(false)
-          errorCount = 0
-          diagnosticCount = 0
-          handler.waitOn(Verification(job, receiver, parse))
-          futureVer = Some(job.finished.map(_ => ()))
-        } catch {
-          case e: Throwable =>
-            job.cancel()
-            throw e
-        }
-        program.completeWith(parse.program)
+        handler.waitOn(Verification(job, receiver, parse))
+        futureVer = Some(receiver.ended.map(_ => ()))
         true
       case None =>
         // the parse stays on record and goes on
@@ -277,14 +263,14 @@ trait VerificationManager extends ManagesLeaf {
     val receiver = relay(None, None)
     coordinator.server.constructAst(path.toString(), backend, receiver, Some(coordinator.localLogger), Some(loader)).map(job => {
       val parse = Parse(job, receiver)
-      futureAst = Some(job.finished.map(_ => ()))
+      futureAst = Some(receiver.ended.map(_ => ()))
       handler.waitOn(parse)
       andThen(parse)
     })
   }
 
-  /** a relay for a parse (no backend), or for a verification with the given backend and the parse job that it takes its program from */
-  def relay(backendClassName: Option[String], parse: Option[Job[Option[Program]]]): Relay
+  /** a relay for a parse (no backend), or for a verification with the given backend and the relay of the parse that it takes its program from */
+  def relay(backendClassName: Option[String], parse: Option[Relay]): Relay
 
   def processErrors(backendClassName: Option[String], errors: Seq[AbstractError], errorMsgPrefix: Option[String] = None): Unit = {
     val errMsgPrefixWithWhitespace = errorMsgPrefix.map(s => s"$s ").getOrElse("")

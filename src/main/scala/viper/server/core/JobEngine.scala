@@ -15,7 +15,6 @@ import scala.collection.mutable
 import scala.concurrent.duration._
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.util.control.{ControlThrowable, NonFatal}
-import scala.util.{Failure, Success, Try}
 
 private[server] sealed abstract class JobKind(val index: Int, val tag: String)
 private[server] object JobKind {
@@ -62,16 +61,18 @@ private[server] final class JobEngine(val maxActiveJobs: Int,
       job
     }
 
-  /** Submits a job whose task can only be made once `input` is there. The job counts and can be
-    * cancelled from now on, and it takes no thread of the job pool while it waits. If `input`
-    * yields nothing, the job ends as `Completed(empty)` without having reported anything.
+  /** Submits a job whose task is made from the result of `source`. The job counts and can be
+    * cancelled from now on, and it takes no thread of the job pool while it waits. It starts when
+    * the task of `source` has returned a result. It ends as `Completed(empty)` without having
+    * reported anything when `source` returned none, as `Failed` when `source` failed, and as
+    * `Cancelled` when `source` was cancelled.
     */
-  def submitWaiting[I, R](kind: JobKind, input: Future[Option[I]], mkTask: I => MessageStreamingTask[R], empty: R,
-                          listener: JobListener[R]): Option[Job[R]] =
+  def submitAfter[I, R](kind: JobKind, source: Job[Option[I]], mkTask: I => MessageStreamingTask[R], empty: R,
+                        listener: JobListener[R]): Option[Job[R]] =
     admit[R](kind, listener).map { job =>
       // not on the job pool: there the reaction would wait behind the running jobs, and it would
       // be lost once the pool has been shut down
-      input.onComplete(result => job.inputArrived(result, mkTask, empty))(ExecutionContext.parasitic)
+      source.returned.foreach(outcome => job.sourceReturned(outcome, mkTask, empty))(ExecutionContext.parasitic)
       job
     }
 
@@ -169,11 +170,9 @@ private[server] final class EngineJob[R](engine: JobEngine, val kind: JobKind, v
   private var reportsClosed = false
 
   private val queue = new LinkedBlockingQueue[Event]()
-  private val finishedPromise = Promise[JobOutcome[R]]()
-  private val donePromise = Promise[JobOutcome[R]]()
+  private val returnedPromise = Promise[JobOutcome[R]]()
 
-  override def finished: Future[JobOutcome[R]] = finishedPromise.future
-  override def done: Future[JobOutcome[R]] = donePromise.future
+  override private[core] def returned: Future[JobOutcome[R]] = returnedPromise.future
 
   // ---------------------------------------------------------------------------------------------
   // starting
@@ -196,16 +195,16 @@ private[server] final class EngineJob[R](engine: JobEngine, val kind: JobKind, v
     }
   }
 
-  private[server] def inputArrived[I](input: Try[Option[I]], mkTask: I => MessageStreamingTask[R], empty: R): Unit = input match {
-    case Success(Some(in)) =>
+  private[server] def sourceReturned[I](source: JobOutcome[Option[I]], mkTask: I => MessageStreamingTask[R], empty: R): Unit = source match {
+    case JobOutcome.Completed(Some(in)) =>
       if (become(Waiting, Queued)) {
         try start(mkTask(in)) catch {
           case e: Throwable => if (become(Queued, Over)) end(JobOutcome.Failed(e))
         }
       }
-    case Success(None) => if (become(Waiting, Over)) end(JobOutcome.Completed(empty))
-    case Failure(_: JobCancelledException) => if (become(Waiting, Over)) end(JobOutcome.Cancelled)
-    case Failure(cause) => if (become(Waiting, Over)) end(JobOutcome.Failed(cause))
+    case JobOutcome.Completed(None) => if (become(Waiting, Over)) end(JobOutcome.Completed(empty))
+    case JobOutcome.Cancelled => if (become(Waiting, Over)) end(JobOutcome.Cancelled)
+    case JobOutcome.Failed(cause) => if (become(Waiting, Over)) end(JobOutcome.Failed(cause))
   }
 
   private def start(task: MessageStreamingTask[R]): Unit = {
@@ -281,7 +280,7 @@ private[server] final class EngineJob[R](engine: JobEngine, val kind: JobKind, v
         // of the job pool, which is at least put on record:
         val limit = engine.cancelLimit
         JobEngine.after(limit) {
-          if (!finishedPromise.isCompleted) {
+          if (!returnedPromise.isCompleted) {
             engine.warn(s"$name was cancelled $limit ago and its task has not returned. It keeps its thread of the job pool until it does.")
           }
         }
@@ -297,7 +296,7 @@ private[server] final class EngineJob[R](engine: JobEngine, val kind: JobKind, v
       reportsClosed = true
       queue.offer(End(outcome))
     }
-    finishedPromise.success(outcome)
+    returnedPromise.success(outcome)
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -317,7 +316,6 @@ private[server] final class EngineJob[R](engine: JobEngine, val kind: JobKind, v
         case End(outcome) =>
           val ended = outcome.asInstanceOf[JobOutcome[R]]
           calling("onDone")(listener.onDone(ended))
-          donePromise.success(ended)
           open = false
         case Quit => open = false
       }
