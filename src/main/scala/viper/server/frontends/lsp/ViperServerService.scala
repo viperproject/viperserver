@@ -10,7 +10,6 @@ import ch.qos.logback.classic.Logger
 import viper.server.ViperConfig
 import viper.server.core.{Job, JobListener, VerificationExecutionContext, ViperBackendConfig, ViperCoreServer}
 import viper.server.utility.ReformatterAstGenerator
-import viper.server.utility.Helpers.validateViperFile
 import viper.server.vsi.DefaultVerificationServerStart
 import viper.silver.ast.Program
 import viper.silver.parser.ReformatPrettyPrinter
@@ -21,19 +20,11 @@ import scala.concurrent.Future
 class ViperServerService(config: ViperConfig)(override implicit val executor: VerificationExecutionContext)
   extends ViperCoreServer(config)(executor) with DefaultVerificationServerStart {
 
-  /** Starts a parse of `file` that reports to `listener`. None if the file cannot be read or the
-    * server is busy.
-    */
+  /** Starts a parse of `file` that reports to `listener`. None if the server is busy. */
   def constructAst(file: String, backend: ViperBackendConfig, listener: JobListener[Option[Program]],
                    localLogger: Option[Logger] = None, loader: Option[FileLoader]): Option[Job[Option[Program]]] = {
     val logger = combineLoggers(localLogger)
     logger.debug("Requesting ViperServer to start new job...")
-
-    if (!validateViperFile(file)) {
-      logger.debug(s"file not found: $file")
-      return None
-    }
-
     requestAst(file, backend, listener, localLogger, loader)
   }
 

@@ -10,6 +10,7 @@ import ch.qos.logback.classic.Logger
 import viper.server.frontends.lsp
 import scala.concurrent.{Future, Promise}
 import viper.server.core.{Job, JobEngine, JobOutcome, ViperBackendConfig}
+import viper.server.utility.Helpers.validateViperFile
 import scala.concurrent.ExecutionContext
 
 import viper.server.frontends.lsp.VerificationSuccess._
@@ -262,8 +263,9 @@ trait VerificationManager extends ManagesLeaf {
     }
   }
 
-  /** Starts a parse and puts it on record; None if it was refused. The relay of the parse handles
-    * nothing before this file is reset for it and `andThen` has returned.
+  /** Starts a parse and puts it on record; None if the file cannot be read or the server is busy.
+    * The parse reports from its first moment, so the file's old parse diagnostics are cleared
+    * before it is submitted: also when the server then turns out to be busy.
     */
   private def startConstructAst[T](backend: ViperBackendConfig, loader: FileContent, mt: Boolean)(andThen: Parse => T): Option[T] = {
     coordinator.logger.debug(s"startConstructAst")
@@ -272,17 +274,17 @@ trait VerificationManager extends ManagesLeaf {
     val params = lsp.StateChangeParams(lsp.VerificationState.ConstructingAst.id, filename = filename)
     coordinator.sendStateChangeNotification(params, Some(this))
 
+    if (!validateViperFile(path.toString())) {
+      coordinator.logger.debug(s"file not found: $path")
+      return None
+    }
+    this.resetDiagnostics(true)
     val receiver = relay(None)
     coordinator.server.constructAst(path.toString(), backend, receiver, Some(coordinator.localLogger), Some(loader)).map(job => {
-      try {
-        this.resetDiagnostics(true)
-        val parse = Parse(job, receiver)
-        futureAst = Some(job.finished.map(_ => ()))
-        handler.waitOn(parse)
-        andThen(parse)
-      } finally {
-        receiver.open()
-      }
+      val parse = Parse(job, receiver)
+      futureAst = Some(job.finished.map(_ => ()))
+      handler.waitOn(parse)
+      andThen(parse)
     })
   }
 

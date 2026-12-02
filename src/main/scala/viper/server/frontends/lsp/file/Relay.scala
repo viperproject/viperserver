@@ -6,8 +6,6 @@
 
 package viper.server.frontends.lsp.file
 
-import java.util.concurrent.CountDownLatch
-
 import viper.server.core.{JobListener, JobOutcome}
 import viper.server.frontends.lsp
 import viper.server.frontends.lsp.VerificationState._
@@ -84,13 +82,6 @@ trait MessageHandler extends ProjectManager with VerificationManager with Quanti
 class Relay(task: MessageHandler, backendClassName: Option[String]) extends JobListener[Any] {
   val coordinator = task.coordinator
 
-  /** A parse starts when it is submitted, and its file is reset after that. The relay of a
-    * parse therefore handles nothing before `open()`. A verification is held back by its
-    * program instead (see `VerificationManager.bookVerification`).
-    */
-  private val opened = new CountDownLatch(if (backendClassName.isEmpty) 1 else 0)
-  def open(): Unit = opened.countDown()
-
   /** set when the run of this relay is stopped, and never cleared: from then on the relay drops
     * everything, also when the file has started its next run meanwhile */
   @volatile private var off = false
@@ -124,7 +115,6 @@ class Relay(task: MessageHandler, backendClassName: Option[String]) extends JobL
   }
 
   override def onMessage(msg: Message): Unit = {
-    opened.await()
     try receive(msg) finally msg match {
       case _: AstConstructionFailureMessage | _: ExceptionReport => errorsHandledPromise.trySuccess(())
       case _ =>
@@ -132,7 +122,6 @@ class Relay(task: MessageHandler, backendClassName: Option[String]) extends JobL
   }
 
   override def onDone(outcome: JobOutcome[Any]): Unit = {
-    opened.await()
     try {
       if (off) {
         coordinator.logger.debug(s"[receive@${task.filename}/${backendClassName.isDefined}] ignoring the end of the job because we are aborting: $outcome")
