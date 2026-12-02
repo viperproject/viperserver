@@ -6,30 +6,32 @@
 
 package viper.server.frontends.lsp.file
 
-import viper.server.core.{JobListener, JobOutcome}
+import viper.server.core.{Job, JobListener, JobOutcome}
 import viper.server.frontends.lsp
 import viper.server.frontends.lsp.VerificationState._
 import viper.server.frontends.lsp.VerificationSuccess._
 import viper.silver.ast
+import viper.silver.ast.Program
 import viper.silver.reporter._
 import viper.silver.verifier.{AbortedExceptionally, AbstractError, ErrorMessage}
 import viper.server.frontends.lsp.file.ProgressCoordinator
 import viper.silver.parser._
 
-import scala.concurrent.{Await, Future}
+import scala.concurrent.Await
 import scala.concurrent.duration.Duration
 
 trait MessageHandler extends ProjectManager with VerificationManager with QuantifierCodeLens with QuantifierInlayHints with SignatureHelp {
-  override def relay(backendClassName: Option[String], after: Future[Any]): Relay = new Relay(this, backendClassName, after)
+  override def relay(backendClassName: Option[String], parse: Option[Job[Option[Program]]]): Relay = new Relay(this, backendClassName, parse)
 
   var progress: ProgressCoordinator = null
 
-  private def determineSuccess(code: Int): VerificationSuccess = {
+  private def determineSuccess(code: Int, noProgram: Boolean): VerificationSuccess = {
     if (code != 0) {
       Error
     } else if (!parsingCompleted) {
       ParsingFailed
-    } else if (!typeCheckingCompleted) {
+    } else if (!typeCheckingCompleted || noProgram) {
+      // without a program nothing was verified, whatever kind of error the parse reported
       TypecheckingFailed
     } else if (errorCount != 0) {
       VerificationFailed
@@ -39,9 +41,9 @@ trait MessageHandler extends ProjectManager with VerificationManager with Quanti
   }
 
   /** Tells the IDE how a verification has ended. `code` is 0, or -1 for a verification that
-    * failed for the reason `error`.
+    * failed for the reason `error`. `noProgram` says that its parse did not yield a program.
     */
-  def completionHandler(code: Int, error: String = ""): Unit = {
+  def completionHandler(code: Int, error: String = "", noProgram: Boolean = false): Unit = {
     try {
       coordinator.logger.debug(s"completionHandler is called with code $code")
 
@@ -50,7 +52,7 @@ trait MessageHandler extends ProjectManager with VerificationManager with Quanti
       val mt = if (this.manuallyTriggered) 1 else 0
 
       // inform client about postProcessing
-      success = determineSuccess(code)
+      success = determineSuccess(code, noProgram)
       params = lsp.StateChangeParams(PostProcessing.id, filename = filename)
       coordinator.sendStateChangeNotification(params, Some(this))
 
@@ -80,12 +82,13 @@ trait MessageHandler extends ProjectManager with VerificationManager with Quanti
 /** Receives what one job reports and passes it on to the IDE: the job of a parse if
   * `backendClassName` is None, and of a verification with that backend otherwise.
   *
-  * The relay handles nothing before `after` has completed. For a verification that is the moment
-  * at which the relay of its parse has handled everything: the backend runs meanwhile, but what
-  * it reports reaches the IDE after the results of the parse, and the verdict is worked out
-  * when the errors of the parse are known.
+  * `parse` is the parse job that a verification takes its program from, if there is one. The
+  * relay of the verification handles nothing before the relay of that parse has handled
+  * everything: the backend runs meanwhile, but what it reports reaches the IDE after the
+  * results of the parse, and the verdict is worked out when the outcome of the parse and its
+  * errors are known.
   */
-class Relay(task: MessageHandler, backendClassName: Option[String], after: Future[Any]) extends JobListener[Any] {
+class Relay(task: MessageHandler, backendClassName: Option[String], parse: Option[Job[Option[Program]]]) extends JobListener[Any] {
   val coordinator = task.coordinator
 
   /** set when the run of this relay is stopped, and never cleared: from then on the relay drops
@@ -94,7 +97,9 @@ class Relay(task: MessageHandler, backendClassName: Option[String], after: Futur
   def switchOff(): Unit = off = true
 
   /** on the job's own thread, which has nothing else to do; a relay that is off drops everything anyway */
-  private def awaitTurn(): Unit = if (!off) Await.ready(after, Duration.Inf)
+  private def awaitTurn(): Unit = if (!off) parse.foreach(p => Await.ready(p.done, Duration.Inf))
+  /** whether the parse has ended without a program; to be read after `awaitTurn` */
+  private def noProgram: Boolean = parse.exists(_.done.value.exists(_.toOption.contains(JobOutcome.Completed(None))))
 
   /**
     * errors together with the offending node's position (only for errors that have an offending node (i.e. implement
@@ -127,7 +132,7 @@ class Relay(task: MessageHandler, backendClassName: Option[String], after: Futur
     } else outcome match {
       case JobOutcome.Completed(_) =>
         coordinator.logger.debug(s"[receive@${task.filename}/${backendClassName.isDefined}] the job has completed")
-        if (backendClassName.isDefined) task.completionHandler(0)
+        if (backendClassName.isDefined) task.completionHandler(0, noProgram = noProgram)
       case JobOutcome.Cancelled =>
         // whoever cancelled the job tells the IDE
         coordinator.logger.debug(s"[receive@${task.filename}/${backendClassName.isDefined}] the job was cancelled")

@@ -40,6 +40,8 @@ class LspBlackBoxTests extends BlackBoxSuite {
 
   private val verifying = "method m(x: Int) returns (y: Int)\n  ensures y == x\n{\n  y := x\n}\n"
   private val failing = verifying.replace("y == x", "y == x + 1")
+  /** a consistency error: it is neither a syntax error nor a type error, and the file has no program */
+  private val inconsistent = "method two() returns (a: Int, b: Int)\nmethod m() {\n  var x: Int\n  x, x := two()\n}\n"
 
   override def beforeAll(): Unit = {
     super.beforeAll()
@@ -197,15 +199,25 @@ class LspBlackBoxTests extends BlackBoxSuite {
         diagnosticBeforeAnswer(ide, file, from, "incompatible type")
       }
 
-      "answer a file with a consistency error with a failure, and publish the error" in {
-        val file = project("consistency error",
-          "method two() returns (a: Int, b: Int)\nmethod m() {\n  var x: Int\n  x, x := two()\n}\n")
+      "answer `TypecheckingFailed` for a file with a consistency error, and publish the error" in {
+        val file = project("consistency error", inconsistent)
         open(ide, file)
         val from = ide.mark
         ide.verify(file)
-        // today's verdict for a file that has not been parsed before; it is not a type error's
-        verdictOf(ide, file, from) shouldBe "VerificationFailed"
+        verdictOf(ide, file, from) shouldBe "TypecheckingFailed"
         diagnosticBeforeAnswer(ide, file, from, "Consistency error")
+      }
+
+      "answer `TypecheckingFailed` for a consistency error that an edit has introduced" in {
+        val file = project("consistency error by edit", verifying)
+        open(ide, file)
+        var from = ide.mark
+        edit(ide, file, inconsistent)
+        diagnosticOf(ide, file, from, "Consistency error")
+        // the `Verify` uses the parse of the edit, which has no program
+        from = ide.mark
+        ide.verify(file)
+        verdictOf(ide, file, from) shouldBe "TypecheckingFailed"
       }
 
       "verify a file with an import, report an error typed into the imported file for that file, and verify again once it is taken out" in {

@@ -235,7 +235,7 @@ trait VerificationManager extends ManagesLeaf {
     */
   private def bookVerification(parse: Parse, backend: ViperBackendConfig, backendClassName: String): Boolean = {
     val program = Promise[Option[Program]]()
-    val receiver = relay(Some(backendClassName), parse.job.done)
+    val receiver = relay(Some(backendClassName), Some(parse.job))
     coordinator.server.verifyAst(program.future, file.toString(), backend, receiver, Some(coordinator.localLogger)) match {
       case Some(job) =>
         try {
@@ -274,7 +274,7 @@ trait VerificationManager extends ManagesLeaf {
       return None
     }
     this.resetDiagnostics(true)
-    val receiver = relay(None, Future.unit)
+    val receiver = relay(None, None)
     coordinator.server.constructAst(path.toString(), backend, receiver, Some(coordinator.localLogger), Some(loader)).map(job => {
       val parse = Parse(job, receiver)
       futureAst = Some(job.finished.map(_ => ()))
@@ -283,8 +283,8 @@ trait VerificationManager extends ManagesLeaf {
     })
   }
 
-  /** a relay for a parse (None) or for a verification with the given backend, which handles nothing before `after` has completed */
-  def relay(backendClassName: Option[String], after: Future[Any]): Relay
+  /** a relay for a parse (no backend), or for a verification with the given backend and the parse job that it takes its program from */
+  def relay(backendClassName: Option[String], parse: Option[Job[Option[Program]]]): Relay
 
   def processErrors(backendClassName: Option[String], errors: Seq[AbstractError], errorMsgPrefix: Option[String] = None): Unit = {
     val errMsgPrefixWithWhitespace = errorMsgPrefix.map(s => s"$s ").getOrElse("")
