@@ -50,7 +50,7 @@ class ClientAppender(coordinator: ClientCoordinator) extends UnsynchronizedAppen
       case Level.INFO => client.notifyLog(getParams(LogLevel.Info))
       case Level.DEBUG => client.notifyLog(getParams(LogLevel.Debug))
       case Level.TRACE => client.notifyLog(getParams(LogLevel.LowLevelDebug))
-      case Level.ALL => client.notifyLog(getParams(LogLevel.LowLevelDebug))
+      case _ => client.notifyLog(getParams(LogLevel.LowLevelDebug))
     }
   }
 }
