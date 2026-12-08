@@ -99,6 +99,12 @@ class ViperDebugAdapter(coordinator: ClientCoordinator)(implicit executor: Verif
   /** The pause the debug run is in, and a session that serializes the commands on its state. */
   @volatile private var livePause: Option[(sil.DebugPause, ServerDebugSession)] = None
   private val pauseCounter = new AtomicInteger(0)
+  /**
+    * The session wrapping each pause shown so far, so that `stepBack`/a later `next` showing a pause again (see
+    * [[sil.DebugRunController.stepBack]]) reuses the same one instead of wrapping its (not thread-safe) Silicon
+    * session a second time, which could let two wrappers submit commands to it concurrently.
+    */
+  private val pauseSessions = mutable.Map.empty[sil.DebugPause, ServerDebugSession]
   @volatile private var started: Option[StartedDebugSession] = None
   /** The thread whose proof obligation is open, and the model of that obligation. */
   @volatile private var current: Option[(Int, sil.ObligationModel)] = None
@@ -135,6 +141,7 @@ class ViperDebugAdapter(coordinator: ClientCoordinator)(implicit executor: Verif
     caps.setSupportsSetVariable(false)
     caps.setSupportsRestartRequest(false)
     caps.setSupportsConditionalBreakpoints(true)
+    caps.setSupportsStepBack(true)
     val failuresFilter = new ExceptionBreakpointsFilter()
     failuresFilter.setFilter(FailuresFilter)
     failuresFilter.setLabel("Verification failures")
@@ -270,10 +277,16 @@ class ViperDebugAdapter(coordinator: ClientCoordinator)(implicit executor: Verif
       client.foreach(_.breakpoint(e))
     }
 
-  /** Called on the thread of the paused verifier, which waits until `continue` is requested. */
+  /**
+    * Called on the thread of the paused verifier for a new pause, which waits until `continue` is requested; also
+    * called (synchronously, on whichever thread asked) when `stepBack`/`next` shows an earlier/later pause of the
+    * same verifier again (see [[sil.DebugRunController.stepBack]]), which does not wait for anything.
+    */
   override def paused(pause: sil.DebugPause): Unit = {
-    val uri = launchRequest.map(_.uri).getOrElse("")
-    val session = new ServerDebugSession(s"pause-${pauseCounter.incrementAndGet()}", uri, None, pause.session)
+    val session = synchronized(pauseSessions.getOrElseUpdate(pause, {
+      val uri = launchRequest.map(_.uri).getOrElse("")
+      new ServerDebugSession(s"pause-${pauseCounter.incrementAndGet()}", uri, None, pause.session)
+    }))
     pause.messages.foreach(m => output(m.text.stripSuffix("\n") + "\n", outputCategory(m)))
     livePause = Some((pause, session))
     if (current.exists(_._1 == LiveThreadId)) current = None
@@ -389,6 +402,9 @@ class ViperDebugAdapter(coordinator: ClientCoordinator)(implicit executor: Verif
   override def continue_(args: ContinueArguments): CompletableFuture[ContinueResponse] = {
     val response = new ContinueResponse()
     if (livePause.isDefined && (args.getThreadId == LiveThreadId || failures.isEmpty)) {
+      // If stepBack showed an earlier pause, Continue first catches up to the live one (still blocked, unaffected
+      // by stepBack/next so far) by replaying the pauses already recorded, then lets it actually continue.
+      while (controller.stepForward()) {}
       resumeLive()
       response.setAllThreadsContinued(true)
       return CompletableFuture.completedFuture(response)
@@ -416,14 +432,38 @@ class ViperDebugAdapter(coordinator: ClientCoordinator)(implicit executor: Verif
   override def stepIn(args: StepInArguments): CompletableFuture[Void] = step(args.getThreadId, sil.StepKind.In)
   override def stepOut(args: StepOutArguments): CompletableFuture[Void] = step(args.getThreadId, sil.StepKind.Out)
 
-  /** Steps are steps of the paused verification; see [[sil.DebugRunController.step]]. */
+  /**
+    * Steps are steps of the paused verification; see [[sil.DebugRunController.step]]. If `stepBack` showed an
+    * earlier pause, a step forward first replays the next pause already recorded (see
+    * [[sil.DebugRunController.stepForward]]), rather than stepping the real verification, which is still blocked
+    * at the live pause and unaffected until it is caught up to.
+    */
   private def step(threadId: Int, kind: sil.StepKind): CompletableFuture[Void] =
     if (livePause.isEmpty || threadId != LiveThreadId) {
       failed("Only a paused verification can step; once the verification has finished, use Continue to go to the next verification error.")
+    } else if (controller.canStepForward) {
+      if (!controller.stepForward()) output("There is no later pause to step forward to.\n")
+      CompletableFuture.completedFuture(null)
     } else {
       releaseLive(controller.step(kind))
       CompletableFuture.completedFuture(null)
     }
+
+  /**
+    * Shows the pause before the one currently shown, of the same verifier, again; see
+    * [[sil.DebugRunController.stepBack]]. Unlike [[step]], this never affects the real, still-blocked verification.
+    */
+  override def stepBack(args: StepBackArguments): CompletableFuture[Void] = {
+    if (livePause.isEmpty || args.getThreadId != LiveThreadId) {
+      failed("Only a paused verification can step back.")
+    } else {
+      if (!controller.stepBack()) {
+        output("There is no earlier pause to step back to.\n")
+        livePause.foreach { case (p, _) => stoppedLive(p, preserveFocus = true) }
+      }
+      CompletableFuture.completedFuture(null)
+    }
+  }
 
   /** Pauses the running verification before the next statement it executes. */
   override def pause(args: PauseArguments): CompletableFuture[Void] = {

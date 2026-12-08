@@ -35,6 +35,7 @@ class DebugAdapterSpec extends AnyWordSpec {
   private val debug_forall_file = "src/test/resources/viper/debug_forall.vpr"
   private val debug_used_in_proof_file = "src/test/resources/viper/debug_used_in_proof.vpr"
   private val debug_exists_file = "src/test/resources/viper/debug_exists.vpr"
+  private val debug_stepback_file = "src/test/resources/viper/debug_stepback.vpr"
   private val timeoutSeconds = 300L
 
   /** Records the events the adapter sends. */
@@ -166,6 +167,14 @@ class DebugAdapterSpec extends AnyWordSpec {
       case "in" => val a = new StepInArguments(); a.setThreadId(threadId); get(adapter.stepIn(a))
       case "out" => val a = new StepOutArguments(); a.setThreadId(threadId); get(adapter.stepOut(a))
     }
+    client.await { case s: StoppedEventArguments => s }
+  }
+
+  /** Shows the pause before the current one again, and returns the resulting stop. */
+  private def stepBack(adapter: IDebugProtocolServer, client: RecordingClient, threadId: Int): StoppedEventArguments = {
+    val a = new StepBackArguments()
+    a.setThreadId(threadId)
+    get(adapter.stepBack(a))
     client.await { case s: StoppedEventArguments => s }
   }
 
@@ -335,6 +344,45 @@ class DebugAdapterSpec extends AnyWordSpec {
       next.setThreadId(failure.getThreadId)
       assert(scala.util.Try(get(adapter.next(next))).isFailure)
     }
+
+    "step back to an earlier pause without the assumption its later statement added, then step forward again" in
+      withDebugSession(Seq(7, 8), file = debug_stepback_file) { (adapter, client, _, first) =>
+        // Before `inhale x.f == 1` on line 7: neither assumption is there yet.
+        assert(lineOf(adapter, first.getThreadId) == 7)
+        val atLine7 = assumptions(adapter, first.getThreadId).map(_.getValue)
+        assert(!atLine7.exists(_.contains("== 1")), atLine7)
+        assert(!atLine7.exists(_.contains("== 2")), atLine7)
+
+        // Before `inhale x.g == 2` on line 8: the statement on line 7 ran since, so its assumption is there now.
+        val atLine8 = step(adapter, client, first.getThreadId, "next")
+        assert(lineOf(adapter, atLine8.getThreadId) == 8)
+        val line8Assumptions = assumptions(adapter, atLine8.getThreadId).map(_.getValue)
+        assert(line8Assumptions.exists(_.contains("== 1")), line8Assumptions)
+        assert(!line8Assumptions.exists(_.contains("== 2")), line8Assumptions)
+
+        // Stepping back shows line 7's pause again, without the assumption added after it - the real verification
+        // is still blocked at line 8 throughout, unaffected.
+        val backAtLine7 = stepBack(adapter, client, atLine8.getThreadId)
+        assert(lineOf(adapter, backAtLine7.getThreadId) == 7)
+        val backAssumptions = assumptions(adapter, backAtLine7.getThreadId).map(_.getValue)
+        assert(!backAssumptions.exists(_.contains("== 1")), backAssumptions)
+
+        // Stepping forward again (not a real step: nothing is re-executed) returns to line 8's pause.
+        val forwardAtLine8 = step(adapter, client, backAtLine7.getThreadId, "next")
+        assert(lineOf(adapter, forwardAtLine8.getThreadId) == 8)
+        val forwardAssumptions = assumptions(adapter, forwardAtLine8.getThreadId).map(_.getValue)
+        assert(forwardAssumptions.exists(_.contains("== 1")), forwardAssumptions)
+
+        // There is nothing earlier than line 7's pause.
+        val stillAtLine8 = stepBack(adapter, client, forwardAtLine8.getThreadId)
+        stepBack(adapter, client, stillAtLine8.getThreadId)
+        val afterSecondBack = stepBack(adapter, client, stillAtLine8.getThreadId)
+        assert(lineOf(adapter, afterSecondBack.getThreadId) == 7, "there is no pause before line 7's")
+
+        // Continue catches up through the recorded history before letting the real verification continue.
+        continue_(adapter, afterSecondBack.getThreadId)
+        client.await { case t: TerminatedEventArguments => t }
+      }
 
     "pause at a verification failure while the verification is running" in withDebugSession(pauseOnFailures = true) { (adapter, client, _, stopped) =>
       assert(stopped.getReason == StoppedEventArgumentsReason.EXCEPTION)
