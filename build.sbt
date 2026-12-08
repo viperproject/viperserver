@@ -60,6 +60,7 @@ lazy val server = (project in file("."))
         assembly / assemblyMergeStrategy := {
             case LogbackConfigurationFilePattern() => MergeStrategy.first
             case PathList("viper", "silicon", "BuildInfo$.class") => MergeStrategy.first
+            case x if x.endsWith("module-info.class") => MergeStrategy.discard
             case x =>
                 val fallbackStrategy = (assembly / assemblyMergeStrategy).value
                 fallbackStrategy(x)
