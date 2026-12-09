@@ -6,15 +6,13 @@
 
 package viper.server.frontends.lsp.file
 
-import scala.util.{Success, Try}
 import scala.collection.mutable.ArrayBuffer
 import org.eclipse.lsp4j.Range
-import viper.silver.ast.utility.DiskLoader
 import java.nio.file.Path
 import org.eclipse.lsp4j.Position
 import viper.server.frontends.lsp.Common
 
-case class FileContent(path: Path) extends DiskLoader {
+case class FileContent(path: Path) {
   case class FileContentIter(fc: FileContent, delta: Int, var currPos: Option[Position]) extends Iterator[(Char, Position)] {
     override def hasNext: Boolean = currPos.isDefined
     override def next(): (Char, Position) = {
@@ -32,9 +30,6 @@ case class FileContent(path: Path) extends DiskLoader {
     fileContent.clear()
     fileContent.addAll(newContent.split("\n", -1))
   }
-
-  override def loadContent(path: Path): Try[String] =
-    if (this.path == path) Success(fileContent.mkString("\n")) else super.loadContent(path)
 
   def handleChange(range: Range, text: String): Unit = {
     val startLine = range.getStart.getLine
@@ -75,7 +70,14 @@ case class FileContent(path: Path) extends DiskLoader {
     if (pos.getCharacter == line.length) '\n' else line(pos.getCharacter)
   }
 
-  def getIdentAtPos(pos: Position): Option[(String, Range)] = {
+  /** whether the text has the position `pos` */
+  def has(pos: Position): Boolean =
+    pos.getLine >= 0 && pos.getLine < fileContent.length && pos.getCharacter >= 0 && pos.getCharacter <= fileContent(pos.getLine).length
+
+  /** The identifier at `pos`. None also for a position that the text does not have: a request that
+    * waited for a parse is answered when the text may have moved on.
+    */
+  def getIdentAtPos(pos: Position): Option[(String, Range)] = if (!has(pos)) None else {
     normalize(pos).flatMap(nPos => {
       val start = iterBackward(nPos).drop(1).takeWhile { case (c, _) => Common.isIdentChar(c) }.length
       val startPos = new Position(nPos.getLine, nPos.getCharacter - start)

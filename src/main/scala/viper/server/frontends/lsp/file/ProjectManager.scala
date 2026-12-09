@@ -36,6 +36,7 @@ object LeafInfo {
 trait ProjectAware extends ManagesLeaf {
   def getInProjectOpt(uri: String): Option[LeafManager]
   def getInProject(uri: String): LeafManager
+  def answersFrom(uri: String): LeafManager
   def getSignatureHelpProject(uri: String, keyword: String, pos: lsp4j.Position, range: Range): Seq[lsp4j.SignatureInformation]
 }
 
@@ -57,15 +58,37 @@ trait ProjectManager extends ProjectAware {
     }
     becomeRoot
   }
+  /** whether this root stays a root when the parse of another root imports it */
+  def staysRoot: Boolean
+
   def addToOtherProject(newRoot: String, getContents: Boolean): Option[String] = {
-    teardownProject()
     project match {
+      case Left(_) if staysRoot =>
       case Left(_) =>
+        teardownProject()
         project = Right(LeafInfo(newRoot))
       case Right(li) =>
         li.addRoot(newRoot)
     }
     if (getContents) Some(root.content.fileContent.mkString("\n")) else None
+  }
+
+  /** Makes this file a root. The roots that import it keep their data about it, but the IDE is
+    * told at once that it is no longer part of their projects.
+    */
+  def becomeRoot(): Unit = {
+    val oldRoots = project.toOption.map(_.rootsIter.toList).getOrElse(Nil)
+    if (oldRoots.nonEmpty) {
+      project = Left(Map())
+      announceProject()
+      oldRoots.foreach(coordinator.announceProject)
+    }
+  }
+
+  /** tells the IDE the files of this root's project; a file that is a root itself is not among them */
+  def announceProject(): Unit = {
+    val leaves = getRootOpt.map(_.keySet.toSeq).getOrElse(Seq()).filterNot(coordinator.isRoot)
+    coordinator.client.map{_.requestSetupProject(SetupProjectParams(file_uri, leaves.toArray))}
   }
 
   def addToThisProject(uri: String): LeafManager = {
@@ -99,9 +122,7 @@ trait ProjectManager extends ProjectAware {
     for (p <- imports) {
       addToThisProject(p)
     }
-
-    val setupProject = SetupProjectParams(file_uri, imports.toArray)
-    coordinator.client.map{_.requestSetupProject(setupProject)}
+    announceProject()
   }
 
   def projectRoot: Option[String] = project.toOption.map(_.lastRoot)
@@ -117,13 +138,25 @@ trait ProjectManager extends ProjectAware {
   */
   override def getInProject(uri: String): LeafManager =
     getInProjectOpt(uri).getOrElse(addToThisProject(uri))
+  /** What this project has about the file `uri`, to answer a request from. A request never adds a
+    * file to a project: for a file that is not in it, there is no data.
+    */
+  override def answersFrom(uri: String): LeafManager = inProject(uri).getOrElse(LeafManager(uri, "", coordinator))
+  /** the manager of the file `uri` if it is this file or in its project; nothing is added */
+  private def inProject(uri: String): Option[LeafManager] =
+    if (unescape(uri) == unescape(file_uri)) Some(root) else getRootOpt.flatMap(_.get(uri))
 
   def removeDiagnostics(): Unit = {
     projectManagers.foreach(_.foreach(_.removeDiagnostics()))
   }
 
-  override def resetDiagnostics(first: Boolean): Unit = {
-    projectManagers.foreach(_.foreach(_.resetDiagnostics(first)))
+  /** Puts `vs` in place of the diagnostics of the parse (`first`) or of the verification, for
+    * every file of the project.
+    */
+  def replaceDiagnostics(first: Boolean, vs: Seq[Diagnostic]): Unit = {
+    val byManager = vs.groupBy(_.file.toUri().toString()).toSeq.map(g => (getInProject(g._1), g._2))
+    byManager.foreach(g => g._1.replaceDiagnostics(first, g._2))
+    for (ms <- projectManagers; m <- ms if !byManager.exists(_._1 eq m)) m.replaceDiagnostics(first, Seq())
   }
   override def resetContainers(first: Boolean): Unit = {
     projectManagers.foreach(_.foreach(_.resetContainers(first)))
@@ -145,8 +178,12 @@ trait ProjectManager extends ProjectAware {
   def addCodeLens(first: Boolean)(vs: Seq[lsp.CodeLens]): Unit =
     addBtf(uri => getInProject(uri).addCodeLens(first), vs)
 
+  /** Adds diagnostics to those that are there, for the files of the project. Only a parse changes
+    * a project: what a verification reports for a file that has left the project meanwhile is
+    * not shown.
+    */
   override def addDiagnostic(first: Boolean)(vs: Seq[Diagnostic]): Unit =
-    addBtf(uri => getInProject(uri).addDiagnostic(first), vs)
+    addBtf[Diagnostic](uri => ds => inProject(uri).foreach(_.addDiagnostic(first)(ds)), vs)
 
   def addDocumentSymbol(first: Boolean)(vs: Seq[lsp.DocumentSymbol]): Unit =
     addBtf(uri => getInProject(uri).addDocumentSymbol(first), vs)
@@ -159,7 +196,7 @@ trait ProjectManager extends ProjectAware {
   def getGotoDefinitionProject(uri: String, pos: lsp4j.Position): Seq[lsp4j.LocationLink] = {
     val keyword = getIdentAtPos(uri, pos)
     (if (uri != file_uri) root.getGotoDefinition(None, keyword) else Seq()) ++
-      getInProject(uri).getGotoDefinition(Some(pos), keyword)
+      answersFrom(uri).getGotoDefinition(Some(pos), keyword)
   }
 
   def addHoverHint(first: Boolean)(vs: Seq[lsp.HoverHint]): Unit =
@@ -167,7 +204,7 @@ trait ProjectManager extends ProjectAware {
   def getHoverHintProject(uri: String, pos: lsp4j.Position): Seq[lsp4j.Hover] = {
     val keyword = getIdentAtPos(uri, pos)
     (if (uri != file_uri) root.getHoverHint(None, keyword) else Seq()) ++
-      getInProject(uri).getHoverHint(Some(pos), keyword)
+      answersFrom(uri).getHoverHint(Some(pos), keyword)
   }
 
   def addInlayHint(first: Boolean)(vs: Seq[lsp.InlayHint]): Unit =
@@ -180,17 +217,17 @@ trait ProjectManager extends ProjectAware {
     addSib(uri => getInProject(uri).addSignatureHelp(first), vs)
   override def getSignatureHelpProject(uri: String, keyword: String, pos: lsp4j.Position, range: Range): Seq[lsp4j.SignatureInformation] =
     (if (uri == file_uri) root.getSignatureHelp(None, Some((keyword, range))) else Seq()) ++
-      getInProject(uri).getSignatureHelp(Some(pos), Some((keyword, range)))
+      answersFrom(uri).getSignatureHelp(Some(pos), Some((keyword, range)))
 
 
   def addFindReferences(first: Boolean)(vs: Seq[lsp.ReferenceTo]): Unit =
     addBtf(uri => getInProject(uri).addFindReferences(first), vs)
   def getFindReferencesProject(uri: String, pos: lsp4j.Position, includeDeclaration: Boolean, fromReferences: Boolean): Seq[lsp4j.Location] = {
-    val refs = getInProject(uri).getFindReferences(pos, includeDeclaration)
+    val refs = answersFrom(uri).getFindReferences(pos, includeDeclaration)
     if (!refs.isEmpty || !fromReferences) refs else {
       val defns = getGotoDefinitionProject(uri, pos)
       if (defns.length != 1) Nil
-      else getInProject(defns(0).getTargetUri).getFindReferences(defns(0).getTargetSelectionRange.getStart, includeDeclaration)
+      else answersFrom(defns(0).getTargetUri).getFindReferences(defns(0).getTargetSelectionRange.getStart, includeDeclaration)
     }
   }
 
@@ -200,7 +237,7 @@ trait ProjectManager extends ProjectAware {
   def addCompletionProposal(first: Boolean)(vs: Seq[lsp.CompletionProposal]): Unit =
     addSib(uri => getInProject(uri).addCompletionProposal(first), vs)
   def getCompletionProposal(uri: String, pos: lsp4j.Position, @unused char: Option[String], @unused u: Unit) = {
-    val m = getInProject(uri)
+    val m = answersFrom(uri)
     val scope: lsp.SuggestionScope = m.getSuggestionScopeRange(pos).head
     val c = m.content
     val ident = c.getIdentAtPos(pos)
@@ -208,21 +245,17 @@ trait ProjectManager extends ProjectAware {
     // Get character
     val char = c.iterBackward(start).drop(1).find{ case (c, _) => c != ' ' }.map(_._1).getOrElse('\n')
     ((if (uri == file_uri) root.getCompletionProposal(scope, None, char) else Seq()) ++
-      getInProject(uri).getCompletionProposal(scope, Some(pos), char)).distinct
+      answersFrom(uri).getCompletionProposal(scope, Some(pos), char)).distinct
   }
 
   def getIdentAtPos(uri: String, pos: lsp4j.Position): Option[(String, Range)] =
-    getInProject(uri).content.getIdentAtPos(pos)
+    answersFrom(uri).content.getIdentAtPos(pos)
 
-  /** The content of my file changed. Update the text in my local `LeafManager`
-   * but also forward the change to all other roots whose project I am a part
-   * of, so that they can update their local `LeafManager`s for this file */
-  def handleContentChange(range: Range, text: String): Unit = {
+  /** The content of my file changed. Update the text in my local `LeafManager`. The coordinator
+   * forwards the change to the roots that read this file, so that they can update their local
+   * `LeafManager`s for it. */
+  def handleContentChange(range: Range, text: String): Unit =
     root.handleContentChange(range, text)
-    project.foreach(_.rootsIter.foreach(root => {
-      coordinator.handleChangeInLeaf(root, file_uri, range, text)
-    }))
-  }
 
   /** The `ProjectManager` of one of my leaves received a content change
    * message, update my local `LeafManager` instance to reflect that. */
@@ -236,36 +269,37 @@ trait ProjectManager extends ProjectAware {
     }
   }
 
-  // Can force a refresh in the future if we get new ones, so return immediately
+  // A request waits until the record of this root is of the text that is current when the
+  // request arrives. Completion does not wait, because typing triggers it: it is answered from
+  // the record, whose positions follow the edits. The same holds for signature help.
   def getCodeLens(uri: String): Future[Seq[lsp4j.CodeLens]] =
-    Future.successful(getInProject(uri).getCodeLens())
+    getInFuture(answersFrom(uri).getCodeLens())
   // Currently unused
   def getDiagnostics(uri: String): Future[Seq[lsp4j.Diagnostic]] =
-    Future.successful(getInProject(uri).getDiagnostic())
+    Future.successful(answersFrom(uri).getDiagnostic())
   def getInlayHints(uri: String): Future[Seq[lsp4j.InlayHint]] =
-    Future.successful(getInProject(uri).getInlayHint())
+    getInFuture(answersFrom(uri).getInlayHint())
   def getSemanticHighlights(uri: String): Future[Seq[Lsp4jSemanticHighlight]] =
-    Future.successful(getInProject(uri).getSemanticHighlight())
+    getInFuture(answersFrom(uri).getSemanticHighlight())
 
-  // Even though we may be returning a stale request
   def getGotoDefinitions(uri: String, pos: lsp4j.Position): Future[Seq[lsp4j.LocationLink]] =
     getInFuture(getGotoDefinitionProject(uri, pos))
   def getHoverHints(uri: String, pos: lsp4j.Position): Future[Seq[lsp4j.Hover]] =
-    Future.successful(getHoverHintProject(uri, pos))
+    getInFuture(getHoverHintProject(uri, pos))
   def getFindReferences(uri: String, pos: lsp4j.Position, includeDeclaration: Boolean, fromReferences: Boolean = true): Future[Seq[lsp4j.Location]] =
     getInFuture(getFindReferencesProject(uri, pos, includeDeclaration, fromReferences))
   def getRename(uri: String, pos: lsp4j.Position, newName: String): Future[lsp4j.WorkspaceEdit] =
     getInFuture({
       val references = getFindReferencesProject(uri, pos, true, true)
-      getInProject(uri).getRename(references, newName).orNull
+      answersFrom(uri).getRename(references, newName).orNull
     })
 
   def getDocumentSymbols(uri: String): Future[Seq[lsp4j.DocumentSymbol]] =
-    getInFuture(getInProject(uri).getDocumentSymbol())
+    getInFuture(answersFrom(uri).getDocumentSymbol())
   def getDocumentLinks(uri: String): Future[Seq[lsp4j.DocumentLink]] =
-    getInFuture(getInProject(uri).getDocumentLink())
+    getInFuture(answersFrom(uri).getDocumentLink())
   def getFoldingRanges(uri: String): Future[Seq[lsp4j.FoldingRange]] =
-    getInFuture(getInProject(uri).getFoldingRange())
+    getInFuture(answersFrom(uri).getFoldingRange())
   def getCompletionProposal(uri: String, pos: lsp4j.Position, char: Option[String]): Future[Seq[lsp4j.CompletionItem]] =
-    getInFuture(getCompletionProposal(uri, pos, char, ()))
+    Future.fromTry(scala.util.Try(getCompletionProposal(uri, pos, char, ())))
 }

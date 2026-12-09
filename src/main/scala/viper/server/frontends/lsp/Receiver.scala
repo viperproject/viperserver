@@ -138,10 +138,9 @@ trait TextDocumentReceiver extends StandardReceiver with TextDocumentService {
     coordinator.logger.trace(s"[Req: textDocument/didOpen] ${params.toString()}")
     val uri: String = params.getTextDocument.getUri
     try {
-      coordinator.isViperSourceFile(uri).map(_ => {
-        //create new task for opened file
-        coordinator.ensureFmExists(uri, params.getTextDocument.getText)
-      })
+      // on this thread, so that the changes that follow find the file
+      coordinator.openFile(uri, params.getTextDocument.getVersion, params.getTextDocument.getText)
+      coordinator.isViperSourceFile(uri)
     } catch {
       case e: Throwable => coordinator.logger.debug(s"Error handling TextDocument opened: $e")
     }
@@ -150,11 +149,7 @@ trait TextDocumentReceiver extends StandardReceiver with TextDocumentService {
   override def didChange(params: DidChangeTextDocumentParams): Unit = {
     coordinator.logger.trace(s"[Req: textDocument/didChange] ${params.toString()}")
     val uri = params.getTextDocument.getUri
-    for (cc <- params.getContentChanges.asScala) {
-      val (range, text) = (cc.getRange(), cc.getText())
-      coordinator.handleChange(uri, range, text)
-    }
-    coordinator.startParseTypecheck(uri)
+    coordinator.handleChange(uri, params.getTextDocument.getVersion, params.getContentChanges.asScala.toSeq.map(cc => (cc.getRange(), cc.getText())))
   }
 
   override def didClose(params: DidCloseTextDocumentParams): Unit = {
@@ -182,7 +177,7 @@ trait TextDocumentReceiver extends StandardReceiver with TextDocumentService {
     // This happens for every edit, so `trace` to avoid spam
     coordinator.logger.trace(s"[Req: textDocument/documentSymbol] ${params.toString()}")
     val uri = params.getTextDocument.getUri
-    val ds = coordinator.getRoot(uri).getDocumentSymbols(uri)
+    val ds = coordinator.lock.synchronized(coordinator.getRoot(uri).getDocumentSymbols(uri))
     val symbolsEither = ds.map(_.map(Either.forRight[SymbolInformation, DocumentSymbol](_)).asJava)
     symbolsEither.asJava.toCompletableFuture
   }
@@ -191,7 +186,7 @@ trait TextDocumentReceiver extends StandardReceiver with TextDocumentService {
     coordinator.logger.trace(s"[Req: textDocument/definition] ${params.toString()}")
     val uri = params.getTextDocument.getUri
     val pos = params.getPosition
-    coordinator.getRoot(uri).getGotoDefinitions(uri, pos).map(defns => {
+    coordinator.lock.synchronized(coordinator.getRoot(uri).getGotoDefinitions(uri, pos)).map(defns => {
       Either.forRight[java.util.List[_ <: Location], java.util.List[_ <: LocationLink]](defns.asJava)
     }).asJava.toCompletableFuture
   }
@@ -201,8 +196,7 @@ trait TextDocumentReceiver extends StandardReceiver with TextDocumentService {
     coordinator.logger.trace(s"[Req: textDocument/hover] ${params.toString()}")
     val uri = params.getTextDocument.getUri
     val pos = params.getPosition
-    coordinator.getRoot(uri)
-      .getHoverHints(uri, pos)
+    coordinator.lock.synchronized(coordinator.getRoot(uri).getHoverHints(uri, pos))
       .map(_.headOption.orNull)
       .asJava.toCompletableFuture
   }
@@ -210,7 +204,7 @@ trait TextDocumentReceiver extends StandardReceiver with TextDocumentService {
   override def foldingRange(params: FoldingRangeRequestParams) = {
     coordinator.logger.trace(s"[Req: textDocument/foldingRange] ${params.toString()}")
     val uri = params.getTextDocument.getUri
-    val fr = coordinator.getRoot(uri).getFoldingRanges(uri)
+    val fr = coordinator.lock.synchronized(coordinator.getRoot(uri).getFoldingRanges(uri))
     val foldingRanges = fr.map(_.asJava)
     foldingRanges.asJava.toCompletableFuture
   }
@@ -218,7 +212,7 @@ trait TextDocumentReceiver extends StandardReceiver with TextDocumentService {
   override def semanticTokensFull(params: SemanticTokensParams) = {
     coordinator.logger.trace(s"[Req: textDocument/semanticTokens/full] ${params.toString()}")
     val uri = params.getTextDocument.getUri
-    val st = coordinator.getRoot(uri).getSemanticHighlights(uri)
+    val st = coordinator.lock.synchronized(coordinator.getRoot(uri).getSemanticHighlights(uri))
     val semanticTokens = st.map(st => new SemanticTokens(st.flatMap(_.toSeq()).asJava))
     semanticTokens.asJava.toCompletableFuture
   }
@@ -227,7 +221,7 @@ trait TextDocumentReceiver extends StandardReceiver with TextDocumentService {
     // This happens for every scroll, so `trace` to avoid spam
     coordinator.logger.trace(s"[Req: textDocument/inlayHint] ${params.toString()}")
     val uri = params.getTextDocument.getUri
-    val ih = coordinator.getRoot(uri).getInlayHints(uri)
+    val ih = coordinator.lock.synchronized(coordinator.getRoot(uri).getInlayHints(uri))
     val range = params.getRange
     val inlayHints = ih.map(_.filter(ih => Common.containsPosition(range, ih.getPosition) == 0).asJava)
     inlayHints.asJava.toCompletableFuture
@@ -236,7 +230,7 @@ trait TextDocumentReceiver extends StandardReceiver with TextDocumentService {
   override def codeLens(params: CodeLensParams) = {
     coordinator.logger.trace(s"[Req: textDocument/codeLens] ${params.toString()}")
     val uri = params.getTextDocument.getUri
-    val cl = coordinator.getRoot(uri).getCodeLens(uri)
+    val cl = coordinator.lock.synchronized(coordinator.getRoot(uri).getCodeLens(uri))
     val CodeLens = cl.map(_.asJava.asInstanceOf[java.util.List[_ <: CodeLens]])
     CodeLens.asJava.toCompletableFuture
   }
@@ -246,7 +240,7 @@ trait TextDocumentReceiver extends StandardReceiver with TextDocumentService {
     val uri = params.getTextDocument.getUri
     val ctx = Option(params.getContext)
     val isRetrigger = ctx.map(_.isRetrigger).getOrElse(false)
-    val help = coordinator.getRoot(uri).getSignatureHelp(uri, params.getPosition, isRetrigger)
+    val help = coordinator.lock.synchronized(coordinator.getRoot(uri).getSignatureHelp(uri, params.getPosition, isRetrigger))
     ctx.flatMap(ctx => Option(ctx.getActiveSignatureHelp)).flatMap(active => help.map((active, _))).foreach {
       case (active, help) =>
         if (active.getActiveSignature < help.getSignatures.size() && active.getActiveSignature != active.getSignatures.size() - 1) {
@@ -260,7 +254,7 @@ trait TextDocumentReceiver extends StandardReceiver with TextDocumentService {
     coordinator.logger.trace(s"[Req: textDocument/references] ${params.toString()}")
     val uri = params.getTextDocument.getUri
     val id = params.getContext.isIncludeDeclaration
-    val refs = coordinator.getRoot(uri).getFindReferences(uri, params.getPosition, id)
+    val refs = coordinator.lock.synchronized(coordinator.getRoot(uri).getFindReferences(uri, params.getPosition, id))
     refs.map(_.asJava.asInstanceOf[java.util.List[_ <: Location]]).asJava.toCompletableFuture
   }
 
@@ -268,7 +262,7 @@ trait TextDocumentReceiver extends StandardReceiver with TextDocumentService {
     coordinator.logger.trace(s"[Req: textDocument/prepareRename] ${params.toString()}")
     val uri = params.getTextDocument.getUri
     val pos = params.getPosition
-    coordinator.getRoot(uri).getFindReferences(uri, pos, true).map(refs => {
+    coordinator.lock.synchronized(coordinator.getRoot(uri).getFindReferences(uri, pos, true)).map(refs => {
       refs.filter(_.getUri == uri).find(r => Common.containsPosition(r.getRange, pos) == 0).map(r =>
         Either3.forFirst[Range, PrepareRenameResult, PrepareRenameDefaultBehavior](r.getRange)
       ).orNull
@@ -280,7 +274,7 @@ trait TextDocumentReceiver extends StandardReceiver with TextDocumentService {
     val uri = params.getTextDocument.getUri
     val pos = params.getPosition
     val newName = params.getNewName
-    val rename = coordinator.getRoot(uri).getRename(uri, pos, newName)
+    val rename = coordinator.lock.synchronized(coordinator.getRoot(uri).getRename(uri, pos, newName))
     rename.asJava.toCompletableFuture
   }
 
@@ -288,7 +282,7 @@ trait TextDocumentReceiver extends StandardReceiver with TextDocumentService {
     coordinator.logger.trace(s"[Req: textDocument/documentHighlight] ${params.toString()}")
     val uri = params.getTextDocument.getUri
     val pos = params.getPosition
-    coordinator.getRoot(uri).getFindReferences(uri, pos, true).map(refs =>
+    coordinator.lock.synchronized(coordinator.getRoot(uri).getFindReferences(uri, pos, true)).map(refs =>
       refs.filter(_.getUri == uri).map(r => new DocumentHighlight(r.getRange, DocumentHighlightKind.Read))
         .asJava.asInstanceOf[java.util.List[_ <: DocumentHighlight]]
     ).asJava.toCompletableFuture
@@ -297,7 +291,7 @@ trait TextDocumentReceiver extends StandardReceiver with TextDocumentService {
   override def documentLink(params: DocumentLinkParams) = {
     coordinator.logger.trace(s"[Req: textDocument/documentLink] ${params.toString()}")
     val uri = params.getTextDocument.getUri
-    val links = coordinator.getRoot(uri).getDocumentLinks(uri)
+    val links = coordinator.lock.synchronized(coordinator.getRoot(uri).getDocumentLinks(uri))
     links.map(_.asJava).asJava.toCompletableFuture
   }
 
@@ -306,7 +300,7 @@ trait TextDocumentReceiver extends StandardReceiver with TextDocumentService {
     val uri = params.getTextDocument.getUri
     val pos = params.getPosition
     val char = params.getContext.getTriggerCharacter
-    val proposals = coordinator.getRoot(uri).getCompletionProposal(uri, pos, Option(char))
+    val proposals = coordinator.lock.synchronized(coordinator.getRoot(uri).getCompletionProposal(uri, pos, Option(char)))
     val jProposals = proposals.map(p => Either.forLeft[java.util.List[CompletionItem], CompletionList](p.asJava))
     jProposals.asJava.toCompletableFuture
   }
@@ -318,21 +312,14 @@ trait TextDocumentReceiver extends StandardReceiver with TextDocumentService {
 
   override def formatting(params: DocumentFormattingParams) = {
     coordinator.logger.trace(s"[Req: textDocument/formatting] ${params.toString}")
-    val uri = params.getTextDocument.getUri
-    val result = coordinator.getRoot(uri).reformatFile() match {
-      case None => Seq()
-      case Some(e) =>
-        val range = new Range(new Position(0, 0), new Position(Int.MaxValue, Int.MaxValue))
-        Seq(new TextEdit(range, e))
-    }
-    CompletableFuture.completedFuture(result.asJava)
+    coordinator.reformat(params.getTextDocument.getUri)
   }
 
   // --- DISABLED, see comment in `initialize` ---
   override def diagnostic(params: DocumentDiagnosticParams) = {
     coordinator.logger.trace(s"[Req: textDocument/diagnostic] ${params.toString()}")
     val uri = params.getTextDocument.getUri
-    val ds = coordinator.getRoot(uri).getDiagnostics(uri)
+    val ds = coordinator.lock.synchronized(coordinator.getRoot(uri).getDiagnostics(uri))
     ds.map(ds => {
       val diagnostics = new RelatedFullDocumentDiagnosticReport(ds.asJava)
       // Maybe use this in future LSP versions?
@@ -346,7 +333,7 @@ trait TextDocumentReceiver extends StandardReceiver with TextDocumentService {
     coordinator.logger.trace(s"[Req: textDocument/linkedEditingRange] ${params.toString()}")
     val uri = params.getTextDocument.getUri
     val pos = params.getPosition
-    coordinator.getRoot(uri).getFindReferences(uri, pos, true, false).map(refs =>
+    coordinator.lock.synchronized(coordinator.getRoot(uri).getFindReferences(uri, pos, true, false)).map(refs =>
       new LinkedEditingRanges(refs.filter(_.getUri == uri).map(_.getRange).asJava)
     ).asJava.toCompletableFuture
   }
@@ -409,32 +396,14 @@ class CustomReceiver(config: ViperConfig, server: ViperServerService, serverUrl:
   @JsonNotification(C2S_Commands.Verify)
   def onVerify(data: VerifyParams): Unit = {
     coordinator.logger.debug("On verifying")
-    if (coordinator.canVerificationBeStarted(data.uri, data.content, data.manuallyTriggered)) {
-      // stop all other verifications because the backend crashes if multiple verifications are run in parallel
-      coordinator.logger.trace("verification can be started - all running verifications are now going to be stopped")
-      coordinator.stopAllRunningVerifications().map(_ => {
-        coordinator.logger.info("start or restart verification")
-
-        coordinator.startVerification(data.backend, data.customArgs, data.uri, data.manuallyTriggered).map(verificationStarted => {
-          if (verificationStarted) {
-            coordinator.logger.info("Verification Started")
-          } else {
-            coordinator.client.map {
-              _.notifyVerificationNotStarted(VerificationNotStartedParams(data.uri))
-            }
-          }
-        })
-      }).recover(e => {
+    try {
+      coordinator.verify(data)
+    } catch {
+      case e: Throwable =>
         coordinator.logger.debug(s"Error handling verify request: $e")
         coordinator.client.map {
           _.notifyVerificationNotStarted(VerificationNotStartedParams(data.uri))
         }
-      })
-    } else {
-      coordinator.logger.info("The verification cannot be started.")
-      coordinator.client.map {
-        _.notifyVerificationNotStarted(VerificationNotStartedParams(data.uri))
-      }
     }
   }
 
@@ -449,15 +418,14 @@ class CustomReceiver(config: ViperConfig, server: ViperServerService, serverUrl:
   @JsonRequest(C2S_Commands.StopVerification)
   def onStopVerification(request: StopVerificationRequest): CompletableFuture[StopVerificationResponse] = {
     coordinator.logger.debug("on stopping verification")
-    try {
+    val success = try {
       coordinator.stopRunningVerification(request.uri)
-        .map(success => StopVerificationResponse(success))
-        .asJava.toCompletableFuture()
     } catch {
       case e: Throwable =>
         coordinator.logger.debug(s"Error handling stop verification request (critical): $e")
-        CompletableFuture.completedFuture(StopVerificationResponse(false))
+        false
     }
+    CompletableFuture.completedFuture(StopVerificationResponse(success))
   }
 
   override def connect(client: LanguageClient): Unit = {

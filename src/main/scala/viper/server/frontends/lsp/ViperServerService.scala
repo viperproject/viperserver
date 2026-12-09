@@ -27,19 +27,20 @@ class ViperServerService(config: ViperConfig)(override implicit val executor: Ve
     requestAst(file, backend, listener, localLogger, loader)
   }
 
-  /** Books a verification of the program that `parse` constructs. The verification reports to
-    * `listener`. None if the server is busy.
-    */
-  def verifyAst(parse: Job[Option[Program]], file: String, backend: ViperBackendConfig, listener: JobListener[Unit],
+  /** Starts a verification of `program`, which reports to `listener`. None if the server is busy. */
+  def verifyAst(program: Program, file: String, backend: ViperBackendConfig, listener: JobListener[Unit],
                 localLogger: Option[Logger] = None): Option[Job[Unit]] =
-    verify(file, backend, parse, listener, localLogger)
+    verify(file, backend, program, listener, localLogger)
 
-  def reformatFile(file: String, localLogger: Option[Logger] = None): Option[String] = {
+  /** Formats `file`, whose text `loader` provides. This is a parse: it empties Silver's list of
+    * translation errors at its start, so it must not overlap another parse.
+    */
+  def reformatFile(file: String, localLogger: Option[Logger] = None, loader: Option[FileLoader] = None): Option[String] = {
     val logger = combineLoggers(localLogger)
     logger.debug("Requesting ViperServer to create a reformatted file.");
 
     val ast_generator = new ReformatterAstGenerator(logger);
-    val parse_ast = ast_generator.generateViperParseAst(file);
+    val parse_ast = ast_generator.generateViperParseAst(file, loader);
     parse_ast match {
       case Some(p) => Some(ReformatPrettyPrinter.showProgram(p))
       case _ => {

@@ -16,8 +16,7 @@ import org.scalatest.matchers.should.Matchers
 import org.scalatest.{Assertion, Outcome, Succeeded}
 import org.scalatest.wordspec.AnyWordSpec
 import viper.server.ViperConfig
-import viper.server.frontends.lsp.{ClientCoordinator, GetIdentifierResponse, GetRangeResponse, GetViperFileEndingsResponse, HintMessage, IdeLanguageClient, LogParams, SetupProjectParams, StateChangeParams, UnhandledViperServerMessageTypeParams, VerificationNotStartedParams, ViperServerService}
-import viper.server.frontends.lsp.file.FileManager
+import viper.server.frontends.lsp.{ClientCoordinator, GetIdentifierResponse, GetRangeResponse, GetViperFileEndingsResponse, HintMessage, IdeLanguageClient, LogParams, SetupProjectParams, StateChangeParams, UnhandledViperServerMessageTypeParams, VerificationNotStartedParams, VerificationState, VerifyParams, ViperServerService}
 import viper.server.utility.ViperAstGenerator
 import viper.server.vsi.{DefaultVerificationServerStart, JobNotFoundException, VerJobId}
 import viper.silver.ast
@@ -448,43 +447,48 @@ class CoreServerSpec extends AnyWordSpec with Matchers {
     })
 
     s"verification errors do not get filtered - Viper-IDE Issue #326" in withServer[ViperServerService]({ (core, context) =>
-      // this unit test checks that both errors are correctly collected by the relay
+      // this unit test checks that both errors reach the IDE.
       // The reported errors are equal according to the standard equality on AbstractError even though they occur
       // on different lines.
       implicit val ctx: VerificationExecutionContext = context
       val file = "src/test/resources/viper/issues/00326.vpr"
       val lineNrsOfExpectedVerificationErrors = Seq(11, 18)
 
+      val uri = Paths.get(file).toAbsolutePath.toUri.toString
+      val client = new MockClient()
       val coordinator = new ClientCoordinator(core)
-      coordinator.setClient(new MockClient())
-      val fileManager = FileManager(Paths.get(file).toAbsolutePath.toUri.toString, coordinator, None)
-      val relay = fileManager.relay(Some("carbon"), None)
-      core.verify(file, CarbonConfig(List()), getAstByFileName(file), relay, None).get
-      relay.ended
-        .map(_ => relay.reportedErrors.toSeq.map(_._1))
-        .map(actualErrors => {
-          val lineNrsOfActualVerificationErrors = actualErrors
-            .map(_.pos match {
-              case lc: HasLineColumn => lc.line
-              case p => fail(s"error should have positional information but got $p")
-            })
-            .sorted
-          assert(lineNrsOfExpectedVerificationErrors == lineNrsOfActualVerificationErrors)
+      coordinator.setClient(client)
+      coordinator.openFile(uri, 1, new String(java.nio.file.Files.readAllBytes(Paths.get(file))))
+      coordinator.verify(VerifyParams(uri, null, manuallyTriggered = true, null, "carbon", ""))
+      client.verified.future.map(_ => {
+        val lineNrsOfActualVerificationErrors = client.diagnosticsOf(uri).map(_.getRange.getStart.getLine + 1).sorted
+        assert(lineNrsOfExpectedVerificationErrors == lineNrsOfActualVerificationErrors)
       })
     })(viperServerServiceFactory)
 
     class MockClient extends IdeLanguageClient {
+      /** completes when a verification has been answered */
+      val verified: Promise[Unit] = Promise()
+      private val shown = new java.util.concurrent.ConcurrentHashMap[String, Seq[org.eclipse.lsp4j.Diagnostic]]()
+      def diagnosticsOf(uri: String): Seq[org.eclipse.lsp4j.Diagnostic] = shown.getOrDefault(uri, Seq())
       override def requestIdentifier(pos: Position): CompletableFuture[GetIdentifierResponse] = CompletableFuture.failedFuture(new UnsupportedOperationException())
       override def requestRange(range: Range): CompletableFuture[GetRangeResponse] = CompletableFuture.failedFuture(new UnsupportedOperationException())
       override def requestVprFileEndings(): CompletableFuture[GetViperFileEndingsResponse] = CompletableFuture.failedFuture(new UnsupportedOperationException())
-      override def requestSetupProject(param: SetupProjectParams): CompletableFuture[Unit] = CompletableFuture.failedFuture(new UnsupportedOperationException())
+      override def requestSetupProject(param: SetupProjectParams): CompletableFuture[Unit] = CompletableFuture.completedFuture(())
+      override def refreshCodeLenses(): CompletableFuture[Void] = CompletableFuture.completedFuture(null)
+      override def refreshInlayHints(): CompletableFuture[Void] = CompletableFuture.completedFuture(null)
+      override def refreshSemanticTokens(): CompletableFuture[Void] = CompletableFuture.completedFuture(null)
       override def notifyLog(param: LogParams): Unit = {}
       override def notifyHint(param: HintMessage): Unit = {}
       override def notifyUnhandledViperServerMessage(params: UnhandledViperServerMessageTypeParams): Unit = {}
       override def notifyVerificationNotStarted(params: VerificationNotStartedParams): Unit = {}
-      override def notifyStateChanged(params: StateChangeParams): Unit = {}
+      override def notifyStateChanged(params: StateChangeParams): Unit =
+        if (params.newState == VerificationState.Ready.id && params.verificationCompleted == 1) verified.trySuccess(())
       override def telemetryEvent(`object`: Any): Unit = {}
-      override def publishDiagnostics(diagnostics: PublishDiagnosticsParams): Unit = {}
+      override def publishDiagnostics(diagnostics: PublishDiagnosticsParams): Unit = {
+        import scala.jdk.CollectionConverters._
+        shown.put(diagnostics.getUri, diagnostics.getDiagnostics.asScala.toSeq)
+      }
       override def showMessage(messageParams: MessageParams): Unit = {}
       override def showMessageRequest(requestParams: ShowMessageRequestParams): CompletableFuture[MessageActionItem] = CompletableFuture.failedFuture(new UnsupportedOperationException())
       override def logMessage(message: MessageParams): Unit = {}

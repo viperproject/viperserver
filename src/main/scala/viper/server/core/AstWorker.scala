@@ -64,5 +64,10 @@ class AstWorker(val file: String,
     ast_option
   }
 
-  override def call(): Option[Program] = constructAst(args)
+  /** Silver keeps some translation errors in one list for the JVM and empties it only when the next
+    * parse starts. A verification with Silicon that loads a collection type for the first time
+    * fails while the list is not empty, so the parse empties it when it ends, however it ends.
+    */
+  override def call(): Option[Program] =
+    try constructAst(args) finally viper.silver.ast.utility.Consistency.resetMessages()
 }

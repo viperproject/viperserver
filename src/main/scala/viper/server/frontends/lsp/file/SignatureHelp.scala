@@ -21,7 +21,7 @@ trait SignatureHelp extends ProjectAware {
             return None
         }
         val signatureHelps = ArrayBuffer[lsp4j.SignatureInformation]()
-        val m = getInProject(uri)
+        val m = answersFrom(uri)
         var closeBracketCount = 0
         var commaCount = 0
         var currPos = m.content.iterBackward(pos).drop(1).takeWhile(_._2 != start).find { case (c, _) => c == ',' || c == '(' || c == ')' }
