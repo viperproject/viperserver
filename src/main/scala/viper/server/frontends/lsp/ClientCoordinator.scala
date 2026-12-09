@@ -15,7 +15,7 @@ import scala.jdk.CollectionConverters._
 import scala.jdk.FutureConverters._
 import org.eclipse.lsp4j.{Position, TextEdit}
 import viper.server.core.ViperBackendConfig
-import viper.server.frontends.lsp.file.{FileManager, FormatParse, FormatRequest, ParseTurn, ParseWaiter, RootParse, Run, RunState, Snapshot, TextVersion}
+import viper.server.frontends.lsp.file.{FileManager, FormatRequest, ParseTurn, RootParse, Run, RunState, Snapshot, TextVersion}
 import viper.server.utility.Helpers.validateViperFile
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
@@ -63,7 +63,7 @@ import scala.util.control.NonFatal
  *     after a change as soon as no parse runs. Parses run one at a time, because Silver keeps
  *     some of their errors in one list for the JVM.
  *   - A root keeps the record of its last parse. Feature requests are answered from it, and wait
- *     until it is of the text that was current when they arrived.
+ *     until it is of the current text.
  *   - A run is a `Verify` that has not been answered, and there is one at a time. It parses the
  *     texts as they are when its `Verify` arrives, its parse comes before any other, and it is
  *     always answered: with `Ready` or with `VerificationNotStarted`.
@@ -91,11 +91,13 @@ class ClientCoordinator(val server: ViperServerService)(implicit executor: Verif
   /** what holds the parse flag */
   private var parseHolder: Option[ParseTurn] = None
   /** what gets the parse flag when its holder is over: the parse of the run, or one Format Document */
-  private var parseNext: Option[ParseWaiter] = None
+  private var parseNext: Option[ParseTurn] = None
   /** the last run; there is one at a time */
   private var run: Option[Run] = None
   /** every parse uses the parser options of the last `Verify`, and none before the first */
   private def parserOptions: ViperBackendConfig = run.map(_.backend).getOrElse(ViperBackendConfig("silicon", ""))
+  /** the run, as long as it has not been answered */
+  private def outstandingRun: Option[Run] = run.filter(_.outstanding)
 
   /** for what reads or writes the state of this client: the caller has to hold `lock` */
   private def locked(): Unit = assert(Thread.holdsLock(lock), "the lock of the client's state is not held")
@@ -119,7 +121,7 @@ class ClientCoordinator(val server: ViperServerService)(implicit executor: Verif
   def manages(fm: FileManager): Boolean = { locked(); getFile(fm.file_uri).exists(_ eq fm) }
   def isRoot(uri: String): Boolean = { locked(); getFile(uri).exists(_.isRoot) }
   /** whether the run that is outstanding is of `fm` */
-  def hasRun(fm: FileManager): Boolean = { locked(); run.exists(r => r.outstanding && (r.file eq fm)) }
+  def hasRun(fm: FileManager): Boolean = { locked(); outstandingRun.exists(_.file eq fm) }
   /** For a file that is a root, only its own manager publishes diagnostics, and not the manager
     * that a root that imports it has for it.
     */
@@ -132,7 +134,7 @@ class ClientCoordinator(val server: ViperServerService)(implicit executor: Verif
 
   /** the open roots that read the file `uri` as an import */
   private def rootsReading(uri: String): Seq[FileManager] =
-    files.filter(fm => fm.isRoot && fm.projectLeaves.exists(_.contains(uri)))
+    files.filter(_.projectLeaves.exists(_.contains(uri)))
 
   def openFile(uri: String, version: Int, text: String): Unit = lock.synchronized {
     val fm = getFileManager(uri, Some(text))
@@ -142,18 +144,22 @@ class ClientCoordinator(val server: ViperServerService)(implicit executor: Verif
     checkParses()
   }
 
+  /** Applies the edits of one change to the server's text of the file, and to what is stored for
+    * it. An edit that cannot be applied is not handled: one whose range is not in the server's
+    * text, or one without a range, which gives the whole new text and which VS Code does not send
+    * to a server that asks for ranges. The call throws, and from then on the server's text can
+    * differ from the editor's; nothing notices or repairs that. It has not been seen. LSP has no
+    * request for the text of a document; a close and an open of the file give the server the
+    * whole text again.
+    */
   def handleChange(uri: String, version: Int, edits: Seq[(Range, String)]): Unit = lock.synchronized {
     val fm = getFileManager(uri)
-    try {
-      for ((range, text) <- edits) {
-        fm.handleContentChange(range, text)
-        rootsReading(uri).foreach(_.handleChangeInLeaf(uri, range, text))
-      }
-    } finally {
-      // whatever has happened, the text is another one now
-      fm.text = fm.text.map(_.copy(version = version))
-      checkParses()
+    for ((range, text) <- edits) {
+      fm.handleContentChange(range, text)
+      rootsReading(uri).foreach(_.handleChangeInLeaf(uri, range, text))
     }
+    fm.text = fm.text.map(_.copy(version = version))
+    checkParses()
   }
 
   def closeFile(uri: String): Unit = lock.synchronized {
@@ -161,9 +167,8 @@ class ClientCoordinator(val server: ViperServerService)(implicit executor: Verif
       // the roots that read it read it from disk again
       fm.text = None
       // the run of a file that is closed is stopped
-      run.filter(r => r.outstanding && (r.file eq fm)).foreach(endRun)
+      outstandingRun.filter(_.file eq fm).foreach(endRun)
       fm.removeDiagnostics()
-      fm.answerAllWaiting()
       if (fm.isRoot) {
         logger.trace(s"Removing FileManager for $uri")
         _files.remove(uri).foreach(_.close())
@@ -189,36 +194,7 @@ class ClientCoordinator(val server: ViperServerService)(implicit executor: Verif
   def isCurrent(root: FileManager): Boolean = {
     locked()
     val now = versions
-    root.record.isDefined && root.projectManagers.exists(_.forall(m => m.parsed == now.get(Snapshot.key(m.file.path))))
-  }
-
-  /** The run that waits for the parse `p`, if `p` is a run's parse.
-    *
-    * ASSUMPTION: which run a parse is of is not stored. It is worked out from where the parse is,
-    * and that is right only while this holds: WHILE A RUN WAITS FOR ITS PARSE, NOTHING BUT THAT
-    * PARSE IS IN THE WAITING PLACE (`parseNext`), AND WHEN THE WAITING PLACE IS EMPTY, THAT PARSE
-    * HOLDS THE FLAG (`parseHolder`). Three rules give this:
-    *   - a `Verify` empties the waiting place before it puts its parse there or starts it;
-    *   - a Format Document that arrives while a run waits is answered without edits (`reformat`);
-    *   - a `Verify` that arrives while a run is outstanding is refused (`verify`).
-    * Whoever changes one of these rules, for example to let a Format Document wait behind a run,
-    * has to store the run with its parse instead. `waitFor` asserts the first two.
-    */
-  def runOf(p: RootParse): Option[Run] = {
-    locked()
-    run.filter(r => r.state == RunState.Waiting && (parseNext.exists(_ eq p) || (parseNext.isEmpty && parseHolder.exists(_ eq p))))
-  }
-
-  /** A request starts to wait at `root`. A parse of this root whose copy of the texts is of the
-    * versions that are current now is a parse of the request's text, and answers it.
-    */
-  def waits(root: FileManager, request: () => Unit): Unit = {
-    locked()
-    val now = versions
-    (parseHolder.toSeq ++ parseNext.toSeq).foreach {
-      case p: RootParse if (p.root eq root) && p.texts.versions == now => p.alsoAnswers(request)
-      case _ =>
-    }
+    root.projectManagers.exists(_.forall(m => m.parsed == now.get(Snapshot.key(m.file.path))))
   }
 
   /** Asks the IDE to fetch highlighting, inlay hints and code lenses again: it does so by itself
@@ -247,7 +223,7 @@ class ClientCoordinator(val server: ViperServerService)(implicit executor: Verif
     parseHolder = Some(parse)
     val started = try {
       if (!validateViperFile(root.path.toString)) Left("the file is not on disk, or it cannot be written")
-      else server.constructAst(root.path.toString, parse.backend, parse, Some(localLogger), Some(parse.texts)).toRight("the server is busy")
+      else server.requestAst(root.path.toString, parse.backend, parse, Some(localLogger), Some(parse.texts)).toRight("the server is busy")
     } catch {
       case NonFatal(e) => Left(e.toString)
     }
@@ -259,17 +235,13 @@ class ClientCoordinator(val server: ViperServerService)(implicit executor: Verif
     }
   }
 
-  /** A parse is over: its root's record is replaced, or it has ended after a cancel, or it was
-    * the parse of a Format Document. What waits for the flag gets it; if nothing does, a root
-    * that needs a parse gets one.
+  /** The parse that holds the flag is over: its root's record is replaced, or it has ended after
+    * a cancel, or it was the parse of a Format Document. What waits for the flag gets it; if
+    * nothing does, a root that needs a parse gets one.
     */
-  def parseOver(turn: ParseTurn): Unit = {
+  def parseOver(): Unit = {
     locked()
-    if (parseHolder.exists(_ eq turn)) parseHolder = None
-    nextParse()
-  }
-
-  private def nextParse(): Unit = if (parseHolder.isEmpty) {
+    parseHolder = None
     val next = parseNext
     parseNext = None
     next match {
@@ -288,15 +260,6 @@ class ClientCoordinator(val server: ViperServerService)(implicit executor: Verif
     case _ =>
   }
 
-  /** `w` gets the parse flag when its holder is over. The waiting place has to be empty, and a
-    * Format Document never waits while a run does: `runOf` relies on both.
-    */
-  private def waitFor(w: ParseWaiter): Unit = {
-    assert(parseNext.isEmpty, "something waits for the parse flag already")
-    assert(w.isInstanceOf[RootParse] || !run.exists(_.state == RunState.Waiting), "a Format Document may not wait for the parse flag while a run waits for its parse")
-    parseNext = Some(w)
-  }
-
   /** What waits for the parse flag no longer does. A Format Document is answered without edits. */
   private def leaveParseNext(): Unit = {
     parseNext.foreach { case f: FormatRequest => f.reject(); case _: RootParse => }
@@ -312,7 +275,7 @@ class ClientCoordinator(val server: ViperServerService)(implicit executor: Verif
   private def checkParses(): Unit = {
     files.filterNot(_.needsParse).foreach(_.answerAllWaiting())
     if (parseHolder.isEmpty && parseNext.isEmpty)
-      files.find(_.needsParse).foreach(root => startRootParse(new RootParse(root, snapshot(), parserOptions)))
+      files.find(_.needsParse).foreach(root => startRootParse(new RootParse(root, snapshot(), parserOptions, None)))
   }
 
   ///////////////////////
@@ -329,7 +292,7 @@ class ClientCoordinator(val server: ViperServerService)(implicit executor: Verif
     if (!server.isRunning) {
       if (data.manuallyTriggered) hint("The server is not ready yet")
       notStarted("the server is not running")
-    } else if (run.exists(_.outstanding)) notStarted("a run is outstanding and has to be stopped first")
+    } else if (outstandingRun.nonEmpty) notStarted("a run is outstanding and has to be stopped first")
     else if (fm.isEmpty) notStarted("the file is not open")
     else if (!validateViperFile(fm.get.path.toString)) notStarted("the file is not on disk, or it cannot be written")
     else {
@@ -338,29 +301,18 @@ class ClientCoordinator(val server: ViperServerService)(implicit executor: Verif
       logger.info(s"verify ${root.filename} (${data.backend} ${data.customArgs})")
       // a file that an open root imports becomes a root
       root.becomeRoot()
-      val r = new Run(root, data.uri, data.backend, backend, data.manuallyTriggered)
+      val r = new Run(root, backend, data.manuallyTriggered)
       run = Some(r)
-      try {
-        // what the last run has reported goes
-        root.replaceDiagnostics(false, Seq())
-        // The run parses its input, which is the texts as they are now. Its parse comes before any
-        // other: a Format Document that waits gives way, and a parse that is running is asked to cancel.
-        val parse = new RootParse(root, snapshot(), backend)
-        leaveParseNext()
-        if (parseHolder.isEmpty) startRootParse(parse)
-        else {
-          cancelParse()
-          waitFor(parse)
-        }
-      } catch {
-        // a run is answered whatever happens
-        case NonFatal(e) =>
-          logger.error(s"beginning the run of ${root.filename} has failed: $e")
-          if (r.state == RunState.Waiting) {
-            leaveItsParse(r)
-            r.notStarted()
-          }
-          checkParses()
+      // what the last run has reported goes
+      root.replaceDiagnostics(false, Seq())
+      // The run parses its input, which is the texts as they are now. Its parse comes before any
+      // other: a Format Document that waits gives way, and a parse that is running is asked to cancel.
+      val parse = new RootParse(root, snapshot(), backend, Some(r))
+      leaveParseNext()
+      if (parseHolder.isEmpty) startRootParse(parse)
+      else {
+        cancelParse()
+        parseNext = Some(parse)
       }
     }
   }
@@ -370,7 +322,7 @@ class ClientCoordinator(val server: ViperServerService)(implicit executor: Verif
     */
   private def endRun(r: Run): Boolean = r.state match {
     case RunState.Waiting =>
-      leaveItsParse(r)
+      leaveItsParse()
       r.notCompleted()
       true
     case RunState.Verifying =>
@@ -379,11 +331,11 @@ class ClientCoordinator(val server: ViperServerService)(implicit executor: Verif
     case _ => false
   }
 
-  /** The run `r`, which waits, is about to be over: its parse does not start if it has not. If it
-    * runs, it goes on as the parse of a root.
+  /** The run that waits is about to be over: its parse does not start if it has not. If it runs,
+    * it goes on as the parse of a root. Only the parse of the run waits for the flag as a parse.
     */
-  private def leaveItsParse(r: Run): Unit = parseNext match {
-    case Some(p: RootParse) if runOf(p).exists(_ eq r) => parseNext = None
+  private def leaveItsParse(): Unit = parseNext match {
+    case Some(_: RootParse) => parseNext = None
     case _ =>
   }
 
@@ -391,20 +343,24 @@ class ClientCoordinator(val server: ViperServerService)(implicit executor: Verif
     * no verification has to end first.
     */
   def stopRunningVerification(uri: String): Boolean = lock.synchronized {
-    run.filter(_.outstanding) match {
+    outstandingRun match {
       case Some(r) => endRun(r)
       case None =>
         // in the IDE's view a run is outstanding, and only a `Ready` ends it there
-        sendStateChangeNotification(StateChangeParams(VerificationState.Ready.id, verificationCompleted = 0, verificationNeeded = 0, uri = uri))
+        sendNotCompleted(uri)
         true
     }
   }
+
+  /** tells the IDE that the run of the file `uri` is over without a verdict */
+  def sendNotCompleted(uri: String): Unit =
+    sendStateChangeNotification(StateChangeParams(VerificationState.Ready.id, verificationCompleted = 0, verificationNeeded = 0, uri = uri))
 
   /** Stops the run and the parse without waiting for them, and forgets the files: nothing is
     * parsed afterwards. For a `shutdown` and for the end of the connection.
     */
   def stopAllRunningVerifications(): Unit = lock.synchronized {
-    run.filter(_.outstanding).foreach(endRun)
+    outstandingRun.foreach(endRun)
     leaveParseNext()
     // no parse will come for what waits
     files.foreach(_.answerAllWaiting())
@@ -427,19 +383,19 @@ class ClientCoordinator(val server: ViperServerService)(implicit executor: Verif
       case None => startFormat(request)
       case Some(_: RootParse) =>
         cancelParse()
-        waitFor(request)
-      case Some(_) => request.reject()
+        parseNext = Some(request)
+      case Some(_: FormatRequest) => request.reject()
     }
     request.answer
   }
 
-  /** Formats the text of the request's file as it is now. The parse flag has to be free. */
+  /** Formats the text of the request's file as it is now, on the job pool, where the task of
+    * every parse runs. The parse flag has to be free.
+    */
   private def startFormat(request: FormatRequest): Unit = {
-    val turn = new FormatParse
     val texts = snapshot()
     val path = request.path
-    parseHolder = Some(turn)
-    val thread = new Thread(() => {
+    executor.execute(() => {
       var formatted: Option[String] = None
       // the parse flag is released and the request is answered whatever happens
       try {
@@ -449,22 +405,14 @@ class ClientCoordinator(val server: ViperServerService)(implicit executor: Verif
         case NonFatal(e) => logger.debug(s"Error reformatting ${path.getFileName}: $e")
       } finally {
         try {
-          // as after any other parse, see `AstWorker`
-          viper.silver.ast.utility.Consistency.resetMessages()
-          lock.synchronized(parseOver(turn))
+          lock.synchronized(parseOver())
         } finally {
           val edits = formatted.map(text => new TextEdit(new Range(new Position(0, 0), new Position(Int.MaxValue, Int.MaxValue)), text)).toSeq
           request.answer.complete(edits.asJava)
         }
       }
-    }, "format-document")
-    thread.setDaemon(true)
-    try thread.start() catch {
-      case e: Throwable =>
-        logger.error(s"the thread that formats ${path.getFileName} could not be started: $e")
-        request.reject()
-        parseOver(turn)
-    }
+    })
+    parseHolder = Some(request)
   }
 
   /** flushes verification cache, optionally only for a particular file */
@@ -549,10 +497,12 @@ class ClientCoordinator(val server: ViperServerService)(implicit executor: Verif
     locked()
     val fm = getFileManager(uri)
     val becomesLeaf = fm.isRoot && !fm.staysRoot
-    // no parse of its own will come for what waits at it, and its record is no longer kept current
+    // No parse of its own will come for what waits at it, and its record is no longer kept
+    // current: when it is a root again, it has not been parsed.
     if (becomesLeaf) {
       fm.answerAllWaiting()
-      fm.record = None
+      fm.root.parsed = None
+      fm.lastPhase = None
     }
     val content = fm.addToOtherProject(root, getContents)
     // from now on the root that imports it publishes its diagnostics

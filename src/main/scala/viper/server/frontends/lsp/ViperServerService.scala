@@ -8,29 +8,15 @@ package viper.server.frontends.lsp
 
 import ch.qos.logback.classic.Logger
 import viper.server.ViperConfig
-import viper.server.core.{Job, JobListener, VerificationExecutionContext, ViperBackendConfig, ViperCoreServer}
+import viper.server.core.{VerificationExecutionContext, ViperCoreServer}
 import viper.server.utility.ReformatterAstGenerator
 import viper.server.vsi.DefaultVerificationServerStart
-import viper.silver.ast.Program
 import viper.silver.parser.ReformatPrettyPrinter
 import viper.silver.ast.utility.FileLoader
 
 
 class ViperServerService(config: ViperConfig)(override implicit val executor: VerificationExecutionContext)
   extends ViperCoreServer(config)(executor) with DefaultVerificationServerStart {
-
-  /** Starts a parse of `file` that reports to `listener`. None if the server is busy. */
-  def constructAst(file: String, backend: ViperBackendConfig, listener: JobListener[Option[Program]],
-                   localLogger: Option[Logger] = None, loader: Option[FileLoader]): Option[Job[Option[Program]]] = {
-    val logger = combineLoggers(localLogger)
-    logger.debug("Requesting ViperServer to start new job...")
-    requestAst(file, backend, listener, localLogger, loader)
-  }
-
-  /** Starts a verification of `program`, which reports to `listener`. None if the server is busy. */
-  def verifyAst(program: Program, file: String, backend: ViperBackendConfig, listener: JobListener[Unit],
-                localLogger: Option[Logger] = None): Option[Job[Unit]] =
-    verify(file, backend, program, listener, localLogger)
 
   /** Formats `file`, whose text `loader` provides. This is a parse: it empties Silver's list of
     * translation errors at its start, so it must not overlap another parse.
@@ -48,15 +34,6 @@ class ViperServerService(config: ViperConfig)(override implicit val executor: Ve
         None
       }
     }
-  }
-
-  /** Stops `job` without waiting for it. Returns whether this call has stopped it. */
-  def stopVerification(job: Job[Unit], localLogger: Option[Logger] = None): Boolean = {
-    val stopped = job.cancel()
-    if (stopped) {
-      combineLoggers(localLogger).info(s"verification stopped for job #${job.id}")
-    }
-    stopped
   }
 
   def isSupportedType(t: String): Boolean = {

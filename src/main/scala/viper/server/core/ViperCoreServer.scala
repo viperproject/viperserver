@@ -53,6 +53,9 @@ abstract class ViperCoreServer(val config: ViperConfig)(implicit val executor: V
     */
   def start(): Future[Done] = {
     ViperCache.initialize(globalLogger, config.backendSpecificCache(), config.cacheFile.toOption)
+    // a server that is started again gets a new one: an engine that was stopped stays stopped
+    engine = new JobEngine(config.maximumActiveJobs(), executor, (e: Envelope) => unpack(e),
+      (what, cause) => globalLogger.error(what, cause))
     start(config.maximumActiveJobs()) map { _ =>
       globalLogger.info(s"ViperCoreServer has started.")
       Done
@@ -129,17 +132,12 @@ abstract class ViperCoreServer(val config: ViperConfig)(implicit val executor: V
   // They are run by a `JobEngine` and have nothing to do with the jobs above, which have ids and
   // streams: `--maximumActiveJobs` applies to each of the two on its own.
 
-  private val lifecycleLock = new Object
-  /** created by the first submission after a `start`, given up by `stop`; guarded by `lifecycleLock` */
-  private var engine: JobEngine = _
+  /** created by `start`. A submission that races a `stop` is refused by the engine itself, or its job is cancelled. */
+  @volatile private var engine: JobEngine = _
 
-  private[server] def jobEngine: JobEngine = lifecycleLock.synchronized {
+  private[server] def jobEngine: JobEngine = {
     if (!isRunning) {
       throw new IllegalStateException("Instance of ViperCoreServer already stopped")
-    }
-    if (engine == null) {
-      engine = new JobEngine(config.maximumActiveJobs(), runnable => executor.execute(runnable), (e: Envelope) => unpack(e),
-        (what, cause) => globalLogger.error(what, cause), what => globalLogger.warn(what))
     }
     engine
   }
@@ -153,16 +151,9 @@ abstract class ViperCoreServer(val config: ViperConfig)(implicit val executor: V
     */
   def requestAst(file: String, backend_config: ViperBackendConfig, listener: JobListener[Option[Program]],
                  localLogger: Option[Logger], loader: Option[FileLoader]): Option[Job[Option[Program]]] = {
-    require(config != null)
     val logger = combineLoggers(localLogger)
     val task = new AstWorker(file, backend_config.toList, logger, config, loader)(executor)
-    val job = jobEngine.submit(JobKind.Ast, task, listener)
-    job match {
-      case Some(j) => logger.info(s"AST process #${j.id} has successfully started.")
-      case None => logger.error(s"Could not start AST process. " +
-        s"The maximum number of active AST jobs are currently running (${config.maximumActiveJobs()}).")
-    }
-    job
+    logged("AST", jobEngine.submit(JobKind.Ast, task, listener), logger)
   }
 
   /** Verifies `program` with the given backend. The job starts at once and reports to `listener`.
@@ -174,7 +165,7 @@ abstract class ViperCoreServer(val config: ViperConfig)(implicit val executor: V
     require(program != null && backend_config != null)
     val logger = combineLoggers(localLogger)
     val task = new VerificationWorker(backend_config.toList, programId, program, logger, config)(executor)
-    logged(jobEngine.submit(JobKind.Verification, task, listener), logger)
+    logged("verification", jobEngine.submit(JobKind.Verification, task, listener), logger)
   }
 
   /** Verifies the program that the AST job `parse` constructs. The job is accepted or refused in
@@ -189,14 +180,14 @@ abstract class ViperCoreServer(val config: ViperConfig)(implicit val executor: V
     val logger = combineLoggers(localLogger)
     val args = backend_config.toList
     val mkTask = (p: Program) => new VerificationWorker(args, programId, p, logger, config)(executor)
-    logged(jobEngine.submitAfter(JobKind.Verification, parse, mkTask, (), listener), logger)
+    logged("verification", jobEngine.submitAfter(JobKind.Verification, parse, mkTask, (), listener), logger)
   }
 
-  private def logged(job: Option[Job[Unit]], logger: Logger): Option[Job[Unit]] = {
+  private def logged[R](kind: String, job: Option[Job[R]], logger: Logger): Option[Job[R]] = {
     job match {
-      case Some(j) => logger.info(s"Verification process #${j.id} has successfully started.")
-      case None => logger.error(s"Could not start verification process. " +
-        s"The maximum number of active verification jobs are currently running (${config.maximumActiveJobs()}).")
+      case Some(j) => logger.info(s"The $kind process #${j.id} has successfully started.")
+      case None => logger.error(s"Could not start the $kind process. " +
+        s"The maximum number of active $kind jobs are currently running (${config.maximumActiveJobs()}).")
     }
     job
   }
@@ -247,15 +238,8 @@ abstract class ViperCoreServer(val config: ViperConfig)(implicit val executor: V
     */
   override def stop(): Future[List[String]] = {
     globalLogger.info(s"Stopping ViperCoreServer")
-    val (replies, mine) = lifecycleLock.synchronized {
-      val replies = super.stop()
-      val mine = engine
-      // a server that is started again gets a new one:
-      engine = null
-      (replies, mine)
-    }
-    // outside the lock: cancelling a job runs whatever reacts to its end
-    if (mine != null) mine.stop()
+    val replies = super.stop()
+    engine.stop()
     replies
   }
 }

@@ -201,8 +201,8 @@ class LspBlackBoxTests extends BlackBoxSuite {
     publishedFor(client, file, 0).lastOption.map(_.messages).getOrElse(Seq.empty)
 
   /** what the server has told the IDE since `from` about the project of the root `root`: the
-    * files it pins to it, once for each `SetupProject`. A parse of a root that returns sends
-    * one, so this also counts those parses. */
+    * files it pins to it, once for each `SetupProject`. A parse of a root that returns with a
+    * tree sends one, so this also counts those parses. */
   private def setupsOf(client: LspClient, root: Path, from: Int): Seq[Seq[String]] =
     client.events(from).collect { case p: SetupProject if p.root == uriOf(root) => p.others }
 
@@ -370,7 +370,7 @@ class LspBlackBoxTests extends BlackBoxSuite {
         ide.awaitQuiet()
       }
 
-      // every `Verify` is answered: with `VerificationNotStarted` when a job cannot be started
+      // every `Verify` is answered: with `VerificationNotStarted` for a file that is not on disk
       "say that the verification was not started when the file is no longer on disk, and leave its diagnostics" in {
         val file = project("gone from disk", mistyped)
         open(ide2, file)
@@ -424,8 +424,8 @@ class LspBlackBoxTests extends BlackBoxSuite {
         runAnswers(ide, from, ide.mark) shouldBe empty
       }
 
-      // a request is about the text that was current when it arrived: the first one after an open or an edit
-      // waits for the parse of that text
+      // a request waits for a record of the current text: the first one after an open or an edit waits for the
+      // parse of that text
       "answer requests for its symbols and for a definition from the parse of its text, also right after an open and an edit" in {
         val file = project("symbols", outlined)
         ide.open(file, outlined)
@@ -499,7 +499,7 @@ class LspBlackBoxTests extends BlackBoxSuite {
         ide.symbolNames(file) shouldBe Seq("f", "x", "m", "a", "b")
         ide.definitionsAt(file, line = 4, character = 7) shouldBe Seq((uriOf(file), 0))
         ide.awaitQuiet()
-        // this parse stopped at an earlier phase than the one before it: no `SetupProject`
+        // a parse that finds a syntax error has no tree: no `SetupProject`
         setupsOf(ide, file, from) shouldBe empty
       }
     }
@@ -676,9 +676,9 @@ class LspBlackBoxTests extends BlackBoxSuite {
         shownDiagnostics(ide, file) shouldBe empty
       }
 
-      // A request waits until the record is of the text that was current when it arrived. Completion and signature
-      // help do not wait: typing triggers them, and the positions in the record follow the edits.
-      "hold requests back until the text they arrived for is parsed, and answer completion and signature help at once" in {
+      // A request waits until the record is of the current text. Completion and signature help do not wait:
+      // typing triggers them, and the positions in the record follow the edits.
+      "hold requests back until the current text is parsed, and answer completion and signature help at once" in {
         val file = project("waiting requests", outlined)
         open(ide, file)
         val from = ide.mark
@@ -691,7 +691,7 @@ class LspBlackBoxTests extends BlackBoxSuite {
           ide.prepareRenameRequest(file, 0, 9), ide.renameRequest(file, 0, 9, "g"))
         val atOnce = Seq[Pending[_]](ide.completionRequest(file, 4, 7), ide.signatureHelpRequest(file, 4, 9))
         atOnce.foreach(_.get())
-        withClue("answered although the text they arrived for is still being parsed: ") {
+        withClue("answered although the current text is still being parsed: ") {
           waiting.filter(_.isAnswered).map(_.what) shouldBe empty
         }
         val parseReturned = publication(ide, file, from, "incompatible type", timeoutMs = 120000)._1
@@ -700,8 +700,8 @@ class LspBlackBoxTests extends BlackBoxSuite {
         ide.awaitQuiet()
       }
 
-      // a parse that returns answers the requests that arrived for its text, or for an older one
-      "answer a request that arrives while its text is being parsed from that parse, also when the text has moved on meanwhile" in {
+      // a request waits for a record of the current text, not for the parse of the text it arrived for
+      "answer a request when the current text is parsed, also one that arrived for an earlier text" in {
         val file = project("moved on while parsed", verifying)
         open(ide, file)
         val from = ide.mark
@@ -709,54 +709,18 @@ class LspBlackBoxTests extends BlackBoxSuite {
         val early = ide.symbolsRequest(file)
         ide.append(file, "method second() {\n}\n")
         val late = ide.symbolsRequest(file)
-        // a parse without errors that has returned sends the project when its record is replaced
+        // a parse that has returned with a tree sends the project of its root
         val firstParse = ide.placeOf("the project of the first text", from, timeoutMs = 120000) {
           case p: SetupProject if p.root == uriOf(file) => p
         }
         val secondParse = ide.placeOf("the project of the second text", firstParse + 1, timeoutMs = 120000) {
           case p: SetupProject if p.root == uriOf(file) => p
         }
-        // each is answered from the record of the parse that it waited for
-        early.get(120000) should contain ("first")
-        early.get() should not contain ("second")
+        // both are answered from the record of the second text
+        early.get(120000) should contain ("second")
         late.get(120000) should contain ("second")
-        ide.placeOfAnswer(early) should be > firstParse
-        ide.placeOfAnswer(early) should be < secondParse
+        ide.placeOfAnswer(early) should be > secondParse
         ide.placeOfAnswer(late) should be > secondParse
-        ide.awaitQuiet()
-      }
-
-      // the same for a request that waited before the parse of its root could start
-      "answer a request that waited when a parse started from that parse, also when the text has moved on meanwhile" in {
-        val file = project("moved on", verifying)
-        open(ide, file)
-        val slow = slowToParse(9, verifying)
-        val busy = project("moved on busy", slow)
-        val from = ide.mark
-        ide.open(busy, slow) // parsed for seconds: no parse of the file can start
-        ide.edit(file, slowToParse(9, "method first() {\n}\n"))
-        val early = ide.symbolsRequest(file)
-        // the parse of the file starts when the other one is over, and takes seconds
-        ide.await("the start of the parse of the file", from, timeoutMs = 120000) {
-          case s: StateChange if s.state == "ConstructingAst" && s.filename.contains(file.getFileName.toString) => s
-        }
-        ide.append(file, "method second() {\n}\n")
-        val late = ide.symbolsRequest(file)
-        // a parse without errors that has returned sends the project when its record is replaced
-        val firstParse = ide.placeOf("the project of the first text", from, timeoutMs = 120000) {
-          case p: SetupProject if p.root == uriOf(file) => p
-        }
-        val secondParse = ide.placeOf("the project of the second text", firstParse + 1, timeoutMs = 120000) {
-          case p: SetupProject if p.root == uriOf(file) => p
-        }
-        // each is answered from the record of the parse that it waited for
-        early.get(120000) should contain ("first")
-        early.get() should not contain ("second")
-        late.get(120000) should contain ("second")
-        ide.placeOfAnswer(early) should be > firstParse
-        ide.placeOfAnswer(early) should be < secondParse
-        ide.placeOfAnswer(late) should be > secondParse
-        parsed(ide, busy)
         ide.awaitQuiet()
       }
 
@@ -1044,7 +1008,6 @@ class LspBlackBoxTests extends BlackBoxSuite {
 
       // one run at a time: a `Verify` that arrives while a run is outstanding is refused, and it is answered
       "refuse a `Verify` of the same file and of another one, and go on verifying" in {
-        // today the second `Verify` replaces the run
         val file = project("goes on verifying", endless)
         val other = project("refused", verifying)
         open(ide2, file)

@@ -24,43 +24,38 @@ import org.eclipse.lsp4j.TextEdit
 import scala.collection.mutable.ArrayBuffer
 import scala.util.control.NonFatal
 
-/** Whatever holds the coordinator's parse flag: no two parses of a client may overlap, because
-  * Silver keeps some of a parse's errors in one list for the JVM. A server has one client.
+/** What holds the coordinator's parse flag, or waits for it: the parse of a root, or a Format
+  * Document. No two parses of a client may overlap, because Silver keeps some of a parse's errors
+  * in one list for the JVM. The IDE starts its server for one client (`--singleClient`); the
+  * parses of two clients of one server can overlap.
   */
-trait ParseTurn
+sealed trait ParseTurn
 
-/** What gets the parse flag when the parse that holds it is over: the parse of the run, or one
-  * Format Document.
+/** A Format Document for the file at `path` that has not been answered. Its parse is not a job of
+  * the server: it cannot be cancelled.
   */
-sealed trait ParseWaiter
-
-/** The parse of a Format Document. It is not a job of the server: it cannot be cancelled. */
-final class FormatParse extends ParseTurn
-
-/** A Format Document for the file at `path` that has not been answered. */
-final class FormatRequest(val path: Path) extends ParseWaiter {
+final class FormatRequest(val path: Path) extends ParseTurn {
   val answer: CompletableFuture[java.util.List[_ <: TextEdit]] = new CompletableFuture()
   /** the answer without edits: the text stays as it is */
   def reject(): Unit = answer.complete(java.util.Collections.emptyList[TextEdit]())
 }
 
-/** A parse of the root `root`, of the texts `texts`, with the parser options of `backend`. It holds
-  * the parse flag from its start until the root's record is replaced, or until it has ended after
-  * a cancel. Made under the coordinator's lock, together with the copy of the texts.
+/** A parse of the root `root`, of the texts `texts`, with the parser options of `backend`. `run`
+  * is the run whose input it parses, if it was made for one. It holds the parse flag from its
+  * start until the root's record is replaced, or until it has ended after a cancel. Made under
+  * the coordinator's lock, together with the copy of the texts.
   *
   * What the job reports is only collected, on the job's delivery thread. Everything else happens
   * in `onDone`, which the engine calls last and once: the flow of a parse that returns.
   */
-final class RootParse(val root: FileManager, val texts: Snapshot, val backend: ViperBackendConfig) extends ParseTurn with ParseWaiter with JobListener[Option[ast.Program]] {
+final class RootParse(val root: FileManager, val texts: Snapshot, val backend: ViperBackendConfig, val run: Option[Run])
+  extends ParseTurn with JobListener[Option[ast.Program]] {
   private val coordinator = root.coordinator
 
   // under the coordinator's lock:
   var job: Option[Job[Option[ast.Program]]] = None
-  /** The requests that the record of this parse answers: those that waited when the texts were
-    * copied, and those that arrive while these are still the current texts.
-    */
-  private val waited: ArrayBuffer[() => Unit] = ArrayBuffer.from(root.waitingRequests)
-  def alsoAnswers(request: () => Unit): Unit = waited += request
+  /** the run that waits for this parse; a run that was stopped meanwhile does not, and the parse goes on as the parse of a root */
+  private def waitingRun: Option[Run] = run.filter(_.state == RunState.Waiting)
 
   // on the delivery thread only:
   private val errors: ArrayBuffer[(Seq[AbstractError], Option[String])] = ArrayBuffer()
@@ -82,8 +77,8 @@ final class RootParse(val root: FileManager, val texts: Snapshot, val backend: V
       coordinator.logger.debug(s"the parse of ${root.filename} has ended after a cancel")
       coordinator.lock.synchronized {
         // the frontend never cancels the parse of a run that waits for it; the server does when it stops
-        try coordinator.runOf(this).foreach(_.notCompleted())
-        finally coordinator.parseOver(this)
+        waitingRun.foreach(_.notCompleted())
+        coordinator.parseOver()
       }
     case JobOutcome.Completed(program) => returned(program, None, started = true)
     case JobOutcome.Failed(cause) =>
@@ -99,24 +94,34 @@ final class RootParse(val root: FileManager, val texts: Snapshot, val backend: V
     returned(None, Some(why), started = false)
   }
 
-  /** The steps of a parse that has returned, on one thread. `error` is why the parser
-    * threw or, if not `started`, why the parse could not be started.
+  /** nothing is published or stored for a file that was closed meanwhile, or that is a leaf by now */
+  private def isManagedRoot: Boolean = coordinator.manages(root) && root.isRoot
+
+  /** What follows when a parse has returned, on one thread: first `publish`, under the lock; then
+    * what the features need is worked out from the tree, which takes time and is done outside the
+    * lock; then `store`, under the lock; and at last the parse flag is released. `error` is why
+    * the parser threw or, if not `started`, why the parse could not be started.
     */
   private def returned(program: Option[ast.Program], error: Option[String], started: Boolean): Unit = try {
     publish(program, error, started)
-    store(featuresOfTree())
+    // a parse with a syntax error, or one that threw, has no tree
+    val features = tree.map(t => Features.of(t._1, t._2, coordinator.server.config.beginnerMode()))
+    store(features)
   } catch {
-    case NonFatal(e) => coordinator.logger.error(s"handling the parse of ${root.filename} has failed: $e")
-  } finally {
-    // 6. the parse is over
-    coordinator.lock.synchronized {
-      // no run waits for a parse that is over: `runOf` relies on it
-      try coordinator.runOf(this).foreach(_.failed(new IllegalStateException("the parse has ended without an answer for the run")))
-      finally coordinator.parseOver(this)
-    }
-  }
+    case NonFatal(e) =>
+      coordinator.logger.error(s"handling the parse of ${root.filename} has failed: $e")
+      coordinator.lock.synchronized {
+        // a run is answered whatever happens, and the text is not parsed again
+        waitingRun.foreach(_.failed(e))
+        noteVersions()
+      }
+  } finally coordinator.lock.synchronized(coordinator.parseOver())
 
-  /** Step 1: the warnings and errors, before anything that the run of this parse sends. */
+  /** The warnings and errors of the parse replace those of the last one, and the root's project
+    * becomes the files that the tree imports. Then the run that waits for this parse goes on: it
+    * is answered, or its verification starts. What that verification reports comes after the
+    * errors of the parse, and finds the files of the project.
+    */
   private def publish(program: Option[ast.Program], error: Option[String], started: Boolean): Unit = {
     val failure: VerificationSuccess =
       if (error.isDefined) VerificationSuccess.Error
@@ -125,51 +130,36 @@ final class RootParse(val root: FileManager, val texts: Snapshot, val backend: V
       else VerificationSuccess.Success
 
     coordinator.lock.synchronized {
-      try {
+      if (isManagedRoot) {
         val start = LineColumnPosition(1, 1)
         val diagnostics = errors.toSeq.flatMap(e => root.toDiagnostics(None, e._1, e._2)) ++ error.filterNot(_ => started).map(why =>
           Diagnostic(None, RangePosition(root.path, start, start), s"The file could not be parsed: $why", org.eclipse.lsp4j.DiagnosticSeverity.Error, false, None))
-        if (coordinator.manages(root) && root.isRoot) root.replaceDiagnostics(true, diagnostics)
-        coordinator.runOf(this).foreach(r => if (started) r.parseReturned(program, failure, error.getOrElse("")) else r.notStarted())
-      } catch {
-        // the run is answered whatever happens, and the record is stored all the same: the text is not parsed again
-        case NonFatal(e) =>
-          coordinator.logger.error(s"publishing what the parse of ${root.filename} has found has failed: $e")
-          coordinator.runOf(this).foreach(_.failed(e))
+        root.replaceDiagnostics(true, diagnostics)
+        tree.foreach(t => root.setupProject(t._2.imports.flatMap(_.resolved).map(_.toUri().toString()).toSet))
       }
+      waitingRun.foreach(r => if (started) r.parseReturned(program, failure, error.getOrElse("")) else r.notStarted())
     }
   }
 
-  /** Step 2: what the features need. A parse with a syntax error, or one that threw, has no tree.
-    * This takes time and is done outside the lock.
-    */
-  private def featuresOfTree(): Option[Features] = try {
-    tree.map(t => Features.of(t._1, t._2, coordinator.server.config.beginnerMode()))
-  } catch {
-    case NonFatal(e) =>
-      coordinator.logger.error(s"working out the features of ${root.filename} has failed: $e")
-      None
-  }
-
-  /** Steps 3 to 5: the record, the answers to the requests that waited for it, and the refresh
-    * requests. Nothing is stored for a file that was closed meanwhile, or that is a leaf by now.
+  /** What the features need replaces what is stored, and the versions that the parse read are
+    * noted: the record is of the texts of this parse now. The requests that waited for it are
+    * answered if these are the current texts, and the IDE is asked to fetch again what it does
+    * not ask for by itself.
     */
   private def store(features: Option[Features]): Unit = coordinator.lock.synchronized {
-    if (coordinator.manages(root) && root.isRoot) {
-      val stored = root.record.flatMap(_.features)
-      root.record = Some(ParseRecord(stored))
-      try {
-        // with a tree, this sets the project to the files that the tree imports
-        features.foreach(fs => if (root.replaceFeatures(fs, stored)) root.record = Some(ParseRecord(Some(fs.phase))))
-      } finally {
-        // The versions that this parse read, of the root and of every file of its project. Whatever
-        // has happened before, the text is not parsed again.
-        root.projectManagers.foreach(_.foreach(m => m.parsed = texts.versions.get(Snapshot.key(m.file.path))))
-      }
-      if (coordinator.isCurrent(root)) root.answerAllWaiting() else root.answerWaiting(waited.toList)
+    if (isManagedRoot) {
+      features.foreach(root.replaceFeatures)
+      noteVersions()
+      if (coordinator.isCurrent(root)) root.answerAllWaiting()
       coordinator.refresh()
     }
   }
+
+  /** Notes the versions that this parse read, of the root and of every file of its project. A
+    * root is parsed again when one of them is no longer the current version.
+    */
+  private def noteVersions(): Unit = if (isManagedRoot)
+    root.projectManagers.foreach(_.foreach(m => m.parsed = texts.versions.get(Snapshot.key(m.file.path))))
 }
 
 object RunState {
@@ -183,14 +173,16 @@ object RunState {
   case object Over extends RunState
 }
 
-/** A `Verify` that has not been answered: the run of `file`, which `uri` names in the words of the
-  * `Verify`. There is one run at a time. It is the listener of its verification.
+/** A `Verify` that has not been answered: the run of `file`. There is one run at a time. It is
+  * the listener of its verification.
   *
   * Everything in it is read and written under the coordinator's lock.
   */
-final class Run(val file: FileManager, val uri: String, val backendClassName: String, val backend: ViperBackendConfig, val manuallyTriggered: Boolean) extends JobListener[Unit] {
+final class Run(val file: FileManager, val backend: ViperBackendConfig, val manuallyTriggered: Boolean) extends JobListener[Unit] {
   import RunState._
   private val coordinator = file.coordinator
+  /** the file as the `Verify` named it: its manager is found by that name */
+  private val uri = file.file_uri
 
   var state: RunState = Waiting
   def outstanding: Boolean = state != Over
@@ -209,13 +201,13 @@ final class Run(val file: FileManager, val uri: String, val backendClassName: St
   /** The parse of the run's input has returned: without a program the run is over, with `failure`
     * as its verdict, and with one the verification starts.
     */
-  def parseReturned(program: Option[ast.Program], failure: VerificationSuccess, error: String): Unit = if (state == Waiting) program match {
+  def parseReturned(program: Option[ast.Program], failure: VerificationSuccess, error: String): Unit = program match {
     case None => completed(failure, error)
     case Some(program) =>
       // what the last verification added to the feature data goes
       file.resetContainers(false)
       val started = try {
-        coordinator.server.verifyAst(program, file.file.toString(), backend, this, Some(coordinator.localLogger))
+        coordinator.server.verify(file.file.toString(), backend, program, this, Some(coordinator.localLogger))
       } catch {
         case NonFatal(e) =>
           coordinator.logger.debug(s"Error starting the verification of ${file.filename}: $e")
@@ -229,11 +221,9 @@ final class Run(val file: FileManager, val uri: String, val backendClassName: St
       }
   }
 
-  /** Handling the run has thrown. If it has no verification yet, it is over, as after a parse
-    * that threw.
-    */
+  /** the parse or the verification of the run has failed, or handling its parse has thrown: the run is over */
   def failed(cause: Throwable): Unit =
-    if (state == Waiting) completed(VerificationSuccess.Error, Option(cause.getMessage).getOrElse(cause.toString))
+    completed(VerificationSuccess.Error, Option(cause.getMessage).getOrElse(cause.toString))
 
   /** the run cannot be carried out */
   def notStarted(): Unit = {
@@ -242,10 +232,10 @@ final class Run(val file: FileManager, val uri: String, val backendClassName: St
   }
 
   /** Asks the verification to cancel. The run is over when it has ended. */
-  def stopVerification(): Unit = if (state == Verifying) {
+  def stopVerification(): Unit = {
     state = Stopping
     coordinator.logger.info("Aborting running verification.")
-    job.foreach(j => coordinator.server.stopVerification(j, Some(coordinator.localLogger)))
+    job.foreach(j => if (j.cancel()) coordinator.logger.info(s"verification stopped for job #${j.id}"))
   }
 
   private def completed(success: VerificationSuccess, error: String = ""): Unit = {
@@ -259,46 +249,34 @@ final class Run(val file: FileManager, val uri: String, val backendClassName: St
   /** ends a run that was stopped */
   def notCompleted(): Unit = {
     state = Over
-    coordinator.sendStateChangeNotification(lsp.StateChangeParams(Ready.id, verificationCompleted = 0, verificationNeeded = 0, uri = uri))
+    coordinator.sendNotCompleted(uri)
   }
 
   private def addErrors(errors: Seq[AbstractError], prefix: Option[String] = None): Unit = {
     reportedErrors = reportedErrors ++ errors.map(key)
-    val diagnostics = file.toDiagnostics(Some(backendClassName), errors, prefix)
-    // nothing is shown for a file that was closed
-    if (coordinator.manages(file)) file.addDiagnostic(false)(diagnostics)
+    file.addDiagnostic(false)(file.toDiagnostics(Some(backend.backend_name), errors, prefix))
   }
 
-  /** What the verification reports is sent only while the run is not being stopped. A report that
-    * cannot be handled is dropped: the verification goes on, and the run is answered when it ends.
+  /** What the verification reports is sent only while the run is not being stopped. The file of a
+    * run is open as long as the run is not being stopped. If handling a report throws, the engine
+    * logs it and goes on with the next one.
     */
   override def onMessage(msg: Message): Unit = coordinator.lock.synchronized {
-    try {
-      if (state == Verifying) receive(msg)
-    } catch {
-      case NonFatal(e) => coordinator.logger.error(s"handling a report of the verification of ${file.filename} has failed: $e")
-    }
+    if (state == Verifying) receive(msg)
   }
 
   override def onDone(outcome: JobOutcome[Unit]): Unit = coordinator.lock.synchronized {
-    try {
-      state match {
-        case Verifying => outcome match {
-          case JobOutcome.Completed(_) =>
-            completed(if (reportedErrors.exists(e => file.isError(e._1))) VerificationSuccess.VerificationFailed else VerificationSuccess.Success)
-          case JobOutcome.Failed(cause) =>
-            coordinator.logger.info(s"the verification of ${file.filename} has failed with cause $cause")
-            completed(VerificationSuccess.Error, Option(cause.getMessage).getOrElse(cause.toString))
-          case JobOutcome.Cancelled => notCompleted()
-        }
-        case Stopping => notCompleted()
-        case _ =>
+    state match {
+      case Verifying => outcome match {
+        case JobOutcome.Completed(_) =>
+          completed(if (reportedErrors.exists(e => file.isError(e._1))) VerificationSuccess.VerificationFailed else VerificationSuccess.Success)
+        case JobOutcome.Failed(cause) =>
+          coordinator.logger.info(s"the verification of ${file.filename} has failed with cause $cause")
+          failed(cause)
+        case JobOutcome.Cancelled => notCompleted()
       }
-    } catch {
-      // a run is answered whatever happens
-      case NonFatal(e) =>
-        coordinator.logger.error(s"handling the end of the verification of ${file.filename} has failed: $e")
-        if (outstanding) notCompleted()
+      case Stopping => notCompleted()
+      case _ =>
     }
   }
 
@@ -310,7 +288,7 @@ final class Run(val file: FileManager, val uri: String, val backendClassName: St
       coordinator.logger.debug(s"ExceptionReport (${e.toString()})")
       addErrors(Seq(AbortedExceptionally(e)))
     case InvalidArgumentsReport(_, errors) =>
-      addErrors(errors, Some(s"Invalid arguments have been passed to the backend $backendClassName:"))
+      addErrors(errors, Some(s"Invalid arguments have been passed to the backend ${backend.backend_name}:"))
     case EntitySuccessMessage(_, concerning, _, _) =>
       progress match {
         case None => coordinator.logger.debug("The backend must send a VerificationStart message before the ...Verified message.")
@@ -326,12 +304,11 @@ final class Run(val file: FileManager, val uri: String, val backendClassName: St
       addErrors(failure.errors.filterNot(e => reportedErrors.contains(key(e))))
     case WarningsDuringVerification(warnings) => addErrors(warnings)
     // a verification reports these too, e.g. that no member was selected
-    case WarningsDuringParsing(warnings) => addErrors(warnings)
     case WarningsDuringTypechecking(warnings) => addErrors(warnings)
     case QuantifierChosenTriggersMessage(qexp, triggers, oldTriggers) =>
-      if (coordinator.manages(file)) file.handleQuantifierChosenTriggers(qexp, triggers, oldTriggers)
+      file.handleQuantifierChosenTriggers(qexp, triggers, oldTriggers)
     case QuantifierInstantiationsMessage(quantifier, instantiations, magGen, maxCost) =>
-      if (coordinator.manages(file)) file.handleQuantifierInstantiations(quantifier, instantiations, magGen, maxCost)
+      file.handleQuantifierInstantiations(quantifier, instantiations, magGen, maxCost)
     case m: Message =>
       coordinator.client.map{_.notifyUnhandledViperServerMessage(lsp.UnhandledViperServerMessageTypeParams(m.name, m.toString, lsp.LogLevel.Info.id))}
   }

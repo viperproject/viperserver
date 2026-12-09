@@ -39,11 +39,8 @@ trait ManagesLeaf {
   def filename: String = file.filename
   def path: Path = file.path
 
-  def resetContainers(first: Boolean): Unit
-  def addDiagnostic(first: Boolean)(vs: Seq[Diagnostic]): Unit
-
-  /** Evaluates `f` once the record of this root is of the text that is current now, or of a
-    * newer one; at once if it already is. See [[FileManager.getInFuture]].
+  /** Evaluates `f` once the record of this root is of the current text; at once if it already
+    * is. See [[FileManager.getInFuture]].
     */
   def getInFuture[T](f: => T): Future[T]
 }
@@ -54,15 +51,11 @@ trait ManagesLeaf {
   */
 case class TextVersion(opened: AnyRef, version: Int)
 
-/** That a root has been parsed. What its last parse found is with the files of the root's project:
-  * the diagnostics and what the features need in their containers, and the version of each file
-  * that the parse read in `LeafManager.parsed`. All of it is replaced together, under the
-  * coordinator's lock. `features` is the phase that the parse reached from whose tree the features
-  * in the containers were worked out; that can be a parse before the last one.
-  */
-case class ParseRecord(features: Option[VerificationPhase.VerificationPhase])
-
 /** One file that the editor has open, or that an open file imports.
+  *
+  * The record of a root's last parse is with the files of its project: the diagnostics and what
+  * the features need in their containers, and the version of each file that the parse read in
+  * `LeafManager.parsed`. A root that has not been parsed has read no version of its own text.
   *
   * Everything in it is read and written under the coordinator's lock.
   */
@@ -74,43 +67,32 @@ class FileManager(val root: LeafManager)(implicit executor: VerificationExecutio
   /** the editor's version of the text, if the editor has the file open; a file that is only imported is read from disk */
   var text: Option[TextVersion] = None
   def isOpen: Boolean = text.isDefined
-  /** the record of this root's last parse */
-  var record: Option[ParseRecord] = None
-
   /** a root gets a parse when its record is not of its current text */
   def needsParse: Boolean = isOpen && isRoot && !coordinator.isCurrent(this)
 
   /** a file that a `Verify` has made a root stays one while its run is outstanding */
   override def staysRoot: Boolean = coordinator.hasRun(this)
 
-  /** the requests that wait for a record of the text that was current when they arrived, or of a newer one */
+  /** the requests that wait for a record of the current text */
   private val waiting: ArrayBuffer[() => Unit] = ArrayBuffer()
-  def waitingRequests: Seq[() => Unit] = waiting.toList
 
-  /** A feature request is about the text that is current when it arrives: it is answered when the
-    * record is of this text or of a newer one. Only an open root gets parses, so anything else is
-    * answered at once from what is there.
+  /** A feature request is answered when the record is of the current text. Only an open root gets
+    * parses, so anything else is answered at once from what is there. Called under the lock.
     */
-  override def getInFuture[T](f: => T): Future[T] = coordinator.lock.synchronized {
+  override def getInFuture[T](f: => T): Future[T] =
     if (!needsParse) Future.fromTry(Try(f))
     else {
       val answer = Promise[T]()
-      val request = () => { answer.complete(Try(f)); () }
-      waiting += request
-      coordinator.waits(this, request)
+      waiting += (() => { answer.complete(Try(f)); () })
       answer.future
     }
-  }
-
-  /** answers those of `requests` that still wait */
-  def answerWaiting(requests: Seq[() => Unit]): Unit = {
-    val now = requests.filter(waiting.contains)
-    waiting --= now
-    now.foreach(_())
-  }
 
   /** answers every waiting request from what is there */
-  def answerAllWaiting(): Unit = answerWaiting(waiting.toList)
+  def answerAllWaiting(): Unit = {
+    val now = waiting.toList
+    waiting.clear()
+    now.foreach(_())
+  }
 
   def close(): Unit = {
     answerAllWaiting()

@@ -28,9 +28,9 @@ object JobOutcome {
   final case class Failed(cause: Throwable) extends JobOutcome[Nothing]
 }
 
-/** Receives everything one job reports. All calls come from one thread that belongs to the job,
-  * in the order in which the job reported, and never from a thread of the job itself or from the
-  * thread that submitted it. `onDone` is the last call and happens exactly once, whatever happened
+/** Receives everything one job reports. All calls come from one thread, which the job has for
+  * this alone, in the order in which the job reported: never from a thread that runs the job's
+  * task, and never from the thread that submitted it. `onDone` is the last call and happens exactly once, whatever happened
   * to the job. A job starts when it is submitted, so the first call can come before the submitting
   * call has returned.
   *

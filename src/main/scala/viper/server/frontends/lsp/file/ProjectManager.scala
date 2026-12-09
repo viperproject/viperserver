@@ -35,7 +35,6 @@ object LeafInfo {
 
 trait ProjectAware extends ManagesLeaf {
   def getInProjectOpt(uri: String): Option[LeafManager]
-  def getInProject(uri: String): LeafManager
   def answersFrom(uri: String): LeafManager
   def getSignatureHelpProject(uri: String, keyword: String, pos: lsp4j.Position, range: Range): Seq[lsp4j.SignatureInformation]
 }
@@ -130,21 +129,19 @@ trait ProjectManager extends ProjectAware {
   def projectManagers: Option[Iterator[LeafManager]] = getRootOpt.map(p => Iterator(root) ++ p.valuesIterator)
   def isRoot: Boolean = project.isLeft
 
+  /** the manager of the file `uri` if it is this file or in its project; nothing is added */
   override def getInProjectOpt(uri: String): Option[LeafManager] =
-    if (unescape(uri) == unescape(file_uri)) Some(root) else getRootOpt.get.get(uri)
+    if (unescape(uri) == unescape(file_uri)) Some(root) else getRootOpt.flatMap(_.get(uri))
   /** Gets a file in the current project, or adds it if missing. The latter can
    * happen when, e.g. we get errors in imported files before we get the
    * `PProgram` itself (to setup the project).
   */
-  override def getInProject(uri: String): LeafManager =
+  def getInProject(uri: String): LeafManager =
     getInProjectOpt(uri).getOrElse(addToThisProject(uri))
   /** What this project has about the file `uri`, to answer a request from. A request never adds a
     * file to a project: for a file that is not in it, there is no data.
     */
-  override def answersFrom(uri: String): LeafManager = inProject(uri).getOrElse(LeafManager(uri, "", coordinator))
-  /** the manager of the file `uri` if it is this file or in its project; nothing is added */
-  private def inProject(uri: String): Option[LeafManager] =
-    if (unescape(uri) == unescape(file_uri)) Some(root) else getRootOpt.flatMap(_.get(uri))
+  override def answersFrom(uri: String): LeafManager = getInProjectOpt(uri).getOrElse(LeafManager(uri, "", coordinator))
 
   def removeDiagnostics(): Unit = {
     projectManagers.foreach(_.foreach(_.removeDiagnostics()))
@@ -158,7 +155,7 @@ trait ProjectManager extends ProjectAware {
     byManager.foreach(g => g._1.replaceDiagnostics(first, g._2))
     for (ms <- projectManagers; m <- ms if !byManager.exists(_._1 eq m)) m.replaceDiagnostics(first, Seq())
   }
-  override def resetContainers(first: Boolean): Unit = {
+  def resetContainers(first: Boolean): Unit = {
     projectManagers.foreach(_.foreach(_.resetContainers(first)))
   }
 
@@ -182,8 +179,8 @@ trait ProjectManager extends ProjectAware {
     * a project: what a verification reports for a file that has left the project meanwhile is
     * not shown.
     */
-  override def addDiagnostic(first: Boolean)(vs: Seq[Diagnostic]): Unit =
-    addBtf[Diagnostic](uri => ds => inProject(uri).foreach(_.addDiagnostic(first)(ds)), vs)
+  def addDiagnostic(first: Boolean)(vs: Seq[Diagnostic]): Unit =
+    addBtf[Diagnostic](uri => ds => getInProjectOpt(uri).foreach(_.addDiagnostic(first)(ds)), vs)
 
   def addDocumentSymbol(first: Boolean)(vs: Seq[lsp.DocumentSymbol]): Unit =
     addBtf(uri => getInProject(uri).addDocumentSymbol(first), vs)
@@ -257,21 +254,13 @@ trait ProjectManager extends ProjectAware {
   def handleContentChange(range: Range, text: String): Unit =
     root.handleContentChange(range, text)
 
-  /** The `ProjectManager` of one of my leaves received a content change
-   * message, update my local `LeafManager` instance to reflect that. */
-  def handleChangeInLeaf(leaf: String, range: Range, text: String): Unit = {
-    project match {
-      case Left(project) => project.get(leaf) match {
-        case None => coordinator.logger.error(s"handleChangeInLeaf called on project without leaf (${leaf})")
-        case Some(v) => v.handleContentChange(range, text)
-      }
-      case _ => coordinator.logger.error("handleChangeInLeaf called on non-root")
-    }
-  }
+  /** The text of the file `leaf` of my project has changed: applies the edit to what I hold for it. */
+  def handleChangeInLeaf(leaf: String, range: Range, text: String): Unit =
+    getRootOpt.flatMap(_.get(leaf)).foreach(_.handleContentChange(range, text))
 
-  // A request waits until the record of this root is of the text that is current when the
-  // request arrives. Completion does not wait, because typing triggers it: it is answered from
-  // the record, whose positions follow the edits. The same holds for signature help.
+  // A request waits until the record of this root is of the current text. Completion does not
+  // wait, because typing triggers it: it is answered from the record, whose positions follow the
+  // edits. The same holds for signature help.
   def getCodeLens(uri: String): Future[Seq[lsp4j.CodeLens]] =
     getInFuture(answersFrom(uri).getCodeLens())
   // Currently unused

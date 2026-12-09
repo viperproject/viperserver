@@ -36,8 +36,7 @@ object VerificationPhase {
 /** What the features need, worked out from the tree of one parse. Working it out takes time and
   * needs no state of the frontend, so it is done outside the coordinator's lock.
   */
-case class Features(imports: Set[String],
-                    phase: VerificationPhase.VerificationPhase,
+case class Features(phase: VerificationPhase.VerificationPhase,
                     codeLenses: Seq[silverLsp.CodeLens],
                     documentSymbols: Seq[silverLsp.DocumentSymbol],
                     hoverHints: Seq[silverLsp.HoverHint],
@@ -56,7 +55,6 @@ object Features {
       else if (pProgram.errors.isEmpty) VerificationPhase.ParseEnd
       else VerificationPhase.ParseStart
     Features(
-      pProgram.imports.flatMap(_.resolved).map(_.toUri().toString()).toSet,
       phase,
       HasCodeLens(pProgram).toList,
       HasDocumentSymbol(pProgram).toList,
@@ -76,16 +74,16 @@ object Features {
   * data of a parse's tree, and errors as diagnostics.
   */
 trait ParseResults extends ProjectManager {
-  /** Sets the project to the files that the tree imports, tells the IDE, and puts what the
-    * features need in place of what is stored. `stored` is the phase of the parse that the stored
-    * features are from. A parse that stopped at an earlier phase than that, because the text has an
-    * error, leaves the features as they are: the IDE keeps what it has until the text parses
-    * again. Returns whether the features were replaced.
+  /** the phase that the parse reached from whose tree the stored features were worked out */
+  var lastPhase: Option[VerificationPhase.VerificationPhase] = None
+
+  /** Puts what the features need in place of what is stored. A parse that stopped at an earlier
+    * phase than the one that the stored features are from, because the text has an error, leaves
+    * the features as they are: the IDE keeps what it has until the text parses again.
     */
-  def replaceFeatures(fs: Features, stored: Option[VerificationPhase.VerificationPhase]): Boolean = {
-    setupProject(fs.imports)
-    val replace = fs.phase == VerificationPhase.TypeckEnd || stored.forall(_.order <= fs.phase.order)
-    if (replace) {
+  def replaceFeatures(fs: Features): Unit = {
+    if (fs.phase == VerificationPhase.TypeckEnd || lastPhase.forall(_.order <= fs.phase.order)) {
+      lastPhase = Some(fs.phase)
       resetContainers(true)
       addCodeLens(true)(fs.codeLenses)
       addDocumentSymbol(true)(fs.documentSymbols)
@@ -99,7 +97,6 @@ trait ParseResults extends ProjectManager {
       addSuggestionScopeRange(true)(fs.suggestionScopeRanges)
       addCompletionProposal(true)(fs.completionProposals)
     }
-    replace
   }
 
   /** how the IDE shows `err`: its kind in words, and as an error or as a warning */
@@ -116,7 +113,7 @@ trait ParseResults extends ProjectManager {
   def isError(err: AbstractError): Boolean = kindOf(err)._2 == lsp4j.DiagnosticSeverity.Error
 
   /** whether `err` is a syntax error */
-  def isParserError(err: AbstractError): Boolean = err.fullId != null && err.fullId == "parser.error"
+  def isParserError(err: AbstractError): Boolean = err.fullId == "parser.error"
 
   /** the diagnostics for `errors`, as the IDE shows them */
   def toDiagnostics(backendClassName: Option[String], errors: Seq[AbstractError], errorMsgPrefix: Option[String] = None): Seq[Diagnostic] = {
