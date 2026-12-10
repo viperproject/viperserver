@@ -77,10 +77,6 @@ class TestJobServer(maxActiveJobs: Int = 3)(implicit context: VerificationExecut
   def submitVerification(task: MessageStreamingTask[Unit], listener: JobListener[Unit]): Option[Job[Unit]] =
     jobEngine.submit(JobKind.Verification, task, listener)
 
-  def submitVerificationOf(ast: Job[Option[String]], mkTask: String => MessageStreamingTask[Unit],
-                           listener: JobListener[Unit]): Option[Job[Unit]] =
-    jobEngine.submitAfter(JobKind.Verification, ast, mkTask, (), listener)
-
   /** starts a verification job that has an id and a stream, and completes with what it streamed */
   def streamOfVerification(task: MessageStreamingTask[Unit]): Future[List[String]] = {
     val jid = initializeVerificationProcess(Future.successful(Some(task)), None)
@@ -339,7 +335,8 @@ class JobEngineTests extends AnyWordSpec with Matchers {
 
     "not be held up by a listener that does not return" in withServer() { server =>
       val messages = (1 to 25000).map(i => s"m$i")
-      val task = worker[Unit](messages, ())
+      val reportedAll = new CountDownLatch(1)
+      val task = new ScriptedTask[Unit](t => { messages.foreach(t.say); reportedAll.countDown() })
       val listener = new Recorder[Unit]
       val listenerIsStuck = new CountDownLatch(1)
       val listenerMayContinue = new CountDownLatch(1)
@@ -347,11 +344,11 @@ class JobEngineTests extends AnyWordSpec with Matchers {
         listenerIsStuck.countDown()
         listenerMayContinue.await()
       }
-      val job = server.submitVerification(task, listener).get
+      server.submitVerification(task, listener).get
       try {
         awaitLatch(listenerIsStuck)
-        // the task reports everything and returns while its listener is stuck at the first message:
-        await(job.returned) shouldBe Completed(())
+        // the task reports everything while its listener is stuck at the first message:
+        awaitLatch(reportedAll)
         listener.messages shouldBe List("m1")
         listener.outcomes shouldBe empty
       } finally {
@@ -527,12 +524,10 @@ class JobEngineTests extends AnyWordSpec with Matchers {
     }
 
     "be refused with an exception after the server has been stopped" in withServer() { server =>
-      val ast = server.submitAst(worker[Option[String]](Nil, Some("program")), new Recorder[Option[String]]).get
       await(server.stop())
       val listener = new Recorder[Unit]
       an[IllegalStateException] should be thrownBy server.submitVerification(worker[Unit](Nil, ()), listener)
       an[IllegalStateException] should be thrownBy server.submitAst(worker[Option[String]](Nil, None), new Recorder[Option[String]])
-      an[IllegalStateException] should be thrownBy server.submitVerificationOf(ast, _ => worker[Unit](Nil, ()), listener)
       listener.outcomes shouldBe empty
     }
 
@@ -560,20 +555,6 @@ class JobEngineTests extends AnyWordSpec with Matchers {
       second.thread shouldBe first.thread
       flagAtStart shouldBe false
       listener.messages shouldBe List("second")
-    }
-
-    "not leave the interrupt flag that its task returned with to the job that starts with its result" in withServer() { server =>
-      val task = new ScriptedTask[Option[String]](t => { t.release.await(); Thread.currentThread().interrupt(); Some("program") })
-      val ast = server.submitAst(task, new Recorder[Option[String]]).get
-      val interrupted = Promise[Boolean]()
-      val listener = new Recorder[Unit]
-      server.submitVerificationOf(ast, _ => {
-        interrupted.success(Thread.currentThread().isInterrupted)
-        worker[Unit](Nil, ())
-      }, listener).get
-      task.release.countDown()
-      await(interrupted.future) shouldBe false
-      await(listener.ended) shouldBe Completed(())
     }
 
     "refuse a report that comes after its task has registered its end, as a job with a stream does" in withServer() { server =>
@@ -607,154 +588,6 @@ class JobEngineTests extends AnyWordSpec with Matchers {
       val second = new Recorder[Option[String]]
       server.submitAst(worker[Option[String]](Seq("a2"), Some("program")), second) should not be None
       await(second.ended) shouldBe Completed(Some("program"))
-    }
-  }
-
-  "A verification that is submitted with the AST job that constructs its program" should {
-
-    "run on the program of the AST job once that is there" in withServer() { server =>
-      val astTask = worker[Option[String]](Seq("a1"), Some("program"), blockAfter = Some(1))
-      val ast = server.submitAst(astTask, new Recorder[Option[String]]).get
-      @volatile var receivedAst: Option[String] = None
-      val listener = new Recorder[Unit]
-      server.submitVerificationOf(ast, program => {
-        receivedAst = Some(program)
-        worker[Unit](Seq("v1"), ())
-      }, listener).get
-      Thread.sleep(200)
-      assert(listener.outcomes.isEmpty && receivedAst.isEmpty)
-
-      astTask.release.countDown()
-      await(listener.ended) shouldBe Completed(())
-      receivedAst shouldBe Some("program")
-      // only its own messages:
-      listener.messages shouldBe List("v1")
-    }
-
-    "take no thread of the job pool while it waits" in withServer(poolSize = 2) { server =>
-      // the AST job takes one of the pool's two threads:
-      val astTask = worker[Option[String]](Nil, Some("program"), blockAfter = Some(0))
-      val ast = server.submitAst(astTask, new Recorder[Option[String]]).get
-      awaitLatch(astTask.started)
-      val waitingListener = new Recorder[Unit]
-      val waiting = server.submitVerificationOf(ast, _ => worker[Unit](Seq("v1"), ()), waitingListener).get
-      // the other thread is free for another job:
-      val listener = new Recorder[Unit]
-      server.submitVerification(worker[Unit](Seq("m1"), ()), listener).get
-      await(listener.ended) shouldBe Completed(())
-      listener.messages shouldBe List("m1")
-      waitingListener.outcomes shouldBe empty
-      waiting.cancel() shouldBe true
-      astTask.release.countDown()
-    }
-
-    "run at once when the AST job has ended with a program already" in withServer() { server =>
-      val astListener = new Recorder[Option[String]]
-      val ast = server.submitAst(worker[Option[String]](Nil, Some("program")), astListener).get
-      await(astListener.ended) shouldBe Completed(Some("program"))
-      val listener = new Recorder[Unit]
-      server.submitVerificationOf(ast, _ => worker[Unit](Seq("v1"), ()), listener).get
-      await(listener.ended) shouldBe Completed(())
-      listener.messages shouldBe List("v1")
-    }
-
-    "end without messages when the AST job produced no program" in withServer() { server =>
-      val ast = server.submitAst(worker[Option[String]](Seq("parse error"), None), new Recorder[Option[String]]).get
-      @volatile var taskCreated = false
-      val listener = new Recorder[Unit]
-      server.submitVerificationOf(ast, _ => {
-        taskCreated = true
-        worker[Unit](Seq("v1"), ())
-      }, listener).get
-      await(listener.ended) shouldBe Completed(())
-      listener.messages shouldBe Nil
-      assert(!taskCreated)
-    }
-
-    "end as failed when the AST job threw" in withServer() { server =>
-      val crash = new IllegalStateException("the parser crashed")
-      val astListener = new Recorder[Option[String]]
-      val ast = server.submitAst(new ScriptedTask[Option[String]](_ => throw crash), astListener).get
-      @volatile var taskCreated = false
-      val listener = new Recorder[Unit]
-      server.submitVerificationOf(ast, _ => {
-        taskCreated = true
-        worker[Unit](Seq("v1"), ())
-      }, listener).get
-      await(astListener.ended) shouldBe Failed(crash)
-      await(listener.ended) shouldBe Failed(crash)
-      listener.messages shouldBe Nil
-      assert(!taskCreated)
-    }
-
-    "end as cancelled when the AST job is cancelled" in withServer() { server =>
-      val astTask = worker[Option[String]](Seq("a1"), Some("program"), blockAfter = Some(1))
-      val astListener = new Recorder[Option[String]]
-      val ast = server.submitAst(astTask, astListener).get
-      @volatile var taskCreated = false
-      val listener = new Recorder[Unit]
-      val ver = server.submitVerificationOf(ast, _ => {
-        taskCreated = true
-        worker[Unit](Seq("v1"), ())
-      }, listener).get
-      awaitLatch(astTask.started)
-
-      ast.cancel() shouldBe true
-      await(astListener.ended) shouldBe Cancelled
-      await(listener.ended) shouldBe Cancelled
-      listener.messages shouldBe Nil
-      listener.outcomes.asScala.toList shouldBe List(Cancelled)
-      assert(!taskCreated)
-      ver.cancel() shouldBe false
-    }
-
-    "end as cancelled when it is cancelled itself, once the AST job has returned, and ignore its program" in withServer() { server =>
-      val astTask = worker[Option[String]](Nil, Some("program"), blockAfter = Some(0))
-      val astListener = new Recorder[Option[String]]
-      val ast = server.submitAst(astTask, astListener).get
-      @volatile var taskCreated = false
-      val listener = new Recorder[Unit]
-      val ver = server.submitVerificationOf(ast, _ => {
-        taskCreated = true
-        worker[Unit](Seq("v1"), ())
-      }, listener).get
-
-      ver.cancel() shouldBe true
-      // a job that has no task yet ends when the AST job has returned
-      Thread.sleep(200)
-      listener.outcomes shouldBe empty
-      astTask.release.countDown()
-      await(astListener.ended) shouldBe Completed(Some("program"))
-      await(listener.ended) shouldBe Cancelled
-      assert(!taskCreated)
-      listener.outcomes.asScala.toList shouldBe List(Cancelled)
-    }
-
-    "end as cancelled when it is still waiting as the server is stopped" in withServer() { server =>
-      val astTask = worker[Option[String]](Nil, Some("program"), blockAfter = Some(0))
-      val ast = server.submitAst(astTask, new Recorder[Option[String]]).get
-      awaitLatch(astTask.started)
-      val listener = new Recorder[Unit]
-      server.submitVerificationOf(ast, _ => worker[Unit](Seq("v1"), ()), listener).get
-      await(server.stop()) shouldBe Nil
-      await(listener.ended) shouldBe Cancelled
-    }
-
-    "end as failed when the thread pool refuses its task as the program arrives" in withPool() { context =>
-      val server = new TestJobServer(3)(context)
-      await(server.start())
-      val astTask = worker[Option[String]](Nil, Some("program"), blockAfter = Some(0))
-      val ast = server.submitAst(astTask, new Recorder[Option[String]]).get
-      awaitLatch(astTask.started)
-      val listener = new Recorder[Unit]
-      server.submitVerificationOf(ast, _ => worker[Unit](Seq("v1"), ()), listener).get
-      // the pool lets the task of the AST job run on and takes no new one:
-      context.executorService.shutdown()
-      astTask.release.countDown()
-      val outcome = await(listener.ended)
-      outcome shouldBe a[Failed]
-      outcome.asInstanceOf[Failed].cause shouldBe a[RejectedExecutionException]
-      listener.messages shouldBe Nil
     }
   }
 
@@ -974,13 +807,10 @@ class JobEngineTests extends AnyWordSpec with Matchers {
     "refuse a submission that had passed the server's check when `stop` came" in withServer() { server =>
       // what such a submission holds:
       val engine = server.jobEngine
-      val ast = server.submitAst(worker[Option[String]](Nil, Some("program")), new Recorder[Option[String]]).get
       await(server.stop())
       val listener = new Recorder[Unit]
       an[IllegalStateException] should be thrownBy
         engine.submit(JobKind.Verification, worker[Unit](Seq("m1"), ()), listener)
-      an[IllegalStateException] should be thrownBy
-        engine.submitAfter(JobKind.Verification, ast, (_: String) => worker[Unit](Nil, ()), (), listener)
       Thread.sleep(100)
       listener.messages shouldBe Nil
       listener.outcomes shouldBe empty
@@ -1000,20 +830,18 @@ class JobEngineTests extends AnyWordSpec with Matchers {
       }
     }
 
-    "end a waiting verification and its AST job, which has not started, as cancelled" in withServerAndPool(poolSize = 1) { (server, pool) =>
+    "end a job that has not started as cancelled" in withServerAndPool(poolSize = 1) { (server, pool) =>
       val free = occupy(pool)
       val astTask = worker[Option[String]](Seq("a1"), Some("program"))
-      val (astListener, verListener) = (new Recorder[Option[String]], new Recorder[Unit])
+      val astListener = new Recorder[Option[String]]
       val stopped = try {
         // the pool has no thread for the task of the AST job:
-        val ast = server.submitAst(astTask, astListener).get
-        server.submitVerificationOf(ast, _ => worker[Unit](Seq("v1"), ()), verListener).get
+        server.submitAst(astTask, astListener).get
         server.stop()
       } finally {
         free.countDown() // only now the pool gets to the AST job, and reports its end
       }
       await(astListener.ended) shouldBe Cancelled
-      await(verListener.ended) shouldBe Cancelled
       await(stopped) shouldBe Nil
       assert(astTask.started.getCount == 1, "the task ran although its job had been cancelled")
     }

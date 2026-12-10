@@ -8,8 +8,6 @@ package viper.server.core
 
 import viper.silver.reporter.Message
 
-import scala.concurrent.Future
-
 /** How the task of a job ended. It says nothing about a verdict: verification errors, parse errors
   * and a backend that crashed are reported as messages.
   */
@@ -46,12 +44,6 @@ abstract class Job[R] private[core] () {
 
   /** a number for log lines; the server never finds a job by it */
   def id: Int
-
-  /** Completes when the job's task has returned, the backend's teardown included, or will never
-    * run. The job no longer counts towards the server's limit then. Its listener may still be
-    * behind; it learns of the end from `onDone`.
-    */
-  private[core] def returned: Future[JobOutcome[R]]
 
   /** Cancels the job and returns without waiting for it: a job that has not started will never
     * start, and the thread of a running one is interrupted. Returns true iff this call cancelled

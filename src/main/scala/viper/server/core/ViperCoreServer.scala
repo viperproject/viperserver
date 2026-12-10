@@ -168,21 +168,6 @@ abstract class ViperCoreServer(val config: ViperConfig)(implicit val executor: V
     logged("verification", jobEngine.submit(JobKind.Verification, task, listener), logger)
   }
 
-  /** Verifies the program that the AST job `parse` constructs. The job is accepted or refused in
-    * this call, and from then on it holds its slot and can be cancelled. It starts when the
-    * parser has returned a program. It ends as `Completed` without having reported anything if
-    * the parser returned none, as `Failed` if the parser threw, and as `Cancelled` if `parse` was
-    * cancelled.
-    */
-  def verify(programId: String, backend_config: ViperBackendConfig, parse: Job[Option[Program]], listener: JobListener[Unit],
-             localLogger: Option[Logger]): Option[Job[Unit]] = {
-    require(parse != null && backend_config != null)
-    val logger = combineLoggers(localLogger)
-    val args = backend_config.toList
-    val mkTask = (p: Program) => new VerificationWorker(args, programId, p, logger, config)(executor)
-    logged("verification", jobEngine.submitAfter(JobKind.Verification, parse, mkTask, (), listener), logger)
-  }
-
   private def logged[R](kind: String, job: Option[Job[R]], logger: Logger): Option[Job[R]] = {
     job match {
       case Some(j) => logger.info(s"The $kind process #${j.id} has successfully started.")
