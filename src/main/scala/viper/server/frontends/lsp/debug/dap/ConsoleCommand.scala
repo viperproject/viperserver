@@ -16,6 +16,12 @@ object ConsoleCommand {
   case object Help extends ConsoleCommand
   case object Prove extends ConsoleCommand
   case object Reset extends ConsoleCommand
+  /** Undoes the last change made to the proof obligation (a fold, unfold, assume, assert, remove, instantiate,
+    * witness, or case selection). */
+  case object Undo extends ConsoleCommand
+  /** Exports the session as Viper code to insert at the debugged statement; see `viperExportSession`, which the
+    * IDE uses instead to offer this as a quick fix. */
+  case object Export extends ConsoleCommand
   case object Text extends ConsoleCommand
   case object Counterexample extends ConsoleCommand
   /** Folds (or, if `unfold`, unfolds) the predicate instance `predicate`, e.g. `list(x)`. */
@@ -65,6 +71,8 @@ object ConsoleCommand {
       |  :fold <predicate>      fold a predicate instance
       |  :case <n>              switch to case n of the last fold or unfold, if it produced several
       |  :reset                 discard all changes made to the proof obligation
+      |  :undo                  undo the last change (fold, unfold, assume, remove, ...)
+      |  :export                export the session as Viper code to insert at the debugged statement
       |  :solver <name> [args]  use another SMT solver (z3 or cvc5), optionally with command line arguments
       |  :timeout <ms>          set the prover timeout; 0 means no timeout
       |  :set <setting> <value> change what is shown: internal, axioms, terms, oldHeaps (on/off),
@@ -85,6 +93,8 @@ object ConsoleCommand {
       case "help" | "h" | "?" => Help
       case "prove" | "p" => Prove
       case "reset" | "r" => Reset
+      case "undo" | "un" => Undo
+      case "export" | "ex" => Export
       case "text" => Text
       case "counterexample" | "ce" => Counterexample
       case "fold" => nonEmpty(rest, ":fold")(Fold(_, unfold = false))

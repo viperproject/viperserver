@@ -55,6 +55,14 @@ case class FoldArguments(predicate: String, unfold: Boolean)
 case class TextResponse(obligation: String, counterexample: String)
 
 /**
+  * The response of the custom `viperExportSession` request (see [[viper.silicon.debugger.SiliconDebugSession.exportSession]]).
+  *
+  * @param code  the Viper code to insert at the debugged statement, or null if `error` is set.
+  * @param error why the session cannot be exported, or null if `code` is set.
+  */
+case class ExportResponse(code: String, error: String)
+
+/**
   * The verification debugger as a Debug Adapter Protocol server.
   *
   * A DAP session covers one debug run: the debug run is started once the client has sent `configurationDone`,
@@ -561,6 +569,18 @@ class ViperDebugAdapter(coordinator: ClientCoordinator)(implicit executor: Verif
           model.counterexample.map(sil.DebugRenderer.renderCounterexample).orNull)
     })
 
+  /** The Viper code the session so far can be exported as, to insert at the debugged statement; see `DebugCommands.exportSession`. */
+  @JsonRequest("viperExportSession")
+  def exportSession(): CompletableFuture[ExportResponse] =
+    focusedThread.flatMap(sessionFor) match {
+      case None => CompletableFuture.completedFuture(ExportResponse(null, "There is no proof obligation to work with."))
+      case Some(s) =>
+        s.run(_.exportSession()).map {
+          case Left(error) => ExportResponse(null, error)
+          case Right(code) => ExportResponse(code, null)
+        }.asJava.toCompletableFuture
+    }
+
   /**
     * Runs a Debug Console command on the obligation of the given thread and returns whether it succeeded, what to
     * show, and whether it proved anything.
@@ -594,6 +614,11 @@ class ViperDebugAdapter(coordinator: ClientCoordinator)(implicit executor: Verif
         val run: sil.SiliconDebugSession => sil.DebugCommandResult = cmd match {
           case Prove => _.prove()
           case Reset => _.reset()
+          case Undo => _.undo()
+          case Export => _.exportSession() match {
+            case Left(error) => sil.DebugCommandResult.error(error)
+            case Right(code) => sil.DebugCommandResult(ok = true, Seq(sil.DebugMessage.info(code)))
+          }
           case Assume(e, free) => _.addAssumption(e, free)
           case Remove(ids, chunks) => _.remove(ids, chunks)
           case Instantiate(id, arguments) => _.instantiate(id, arguments)

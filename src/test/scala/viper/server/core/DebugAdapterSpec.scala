@@ -277,6 +277,26 @@ class DebugAdapterSpec extends AnyWordSpec {
       assert(scala.util.Try(evaluate(adapter, ":frobnicate")).isFailure)
     }
 
+    "undo the last Debug Console command, and report when there is nothing left to undo" in withDebugSession() { (adapter, client, _, _) =>
+      evaluate(adapter, ":assume i > 5")
+      client.await { case e: InvalidatedEventArguments => e }
+      assert(evaluate(adapter, ":prove").getResult.contains("PASS"))
+
+      evaluate(adapter, ":undo")
+      client.await { case e: InvalidatedEventArguments => e }
+      assert(evaluate(adapter, ":prove").getResult.contains("FAIL"), "undoing the assumption should restore the original obligation")
+      assert(scala.util.Try(evaluate(adapter, ":undo")).isFailure, "there should be nothing left to undo")
+    }
+
+    "export the session as Viper code, and refuse to once it relies on something unsound" in
+      withDebugSession(pauseOnFailures = true, file = debug_fold_file) { (adapter, _, _, _) =>
+      assert(evaluate(adapter, ":unfold cell(x)").getResult.contains("Unfolded cell(x)"))
+      assert(evaluate(adapter, ":export").getResult.contains("unfold cell(x)"))
+
+      evaluate(adapter, ":assume true")
+      assert(scala.util.Try(evaluate(adapter, ":export")).isFailure, "a free assumption makes the session unsound to export")
+    }
+
     "end the DAP session when the debug session is closed by the server" in withDebugSession() { (_, client, coordinator, _) =>
       Await.result(coordinator.debug.closeAll("the file was modified"), 1.minute)
       client.await { case t: TerminatedEventArguments => t }
