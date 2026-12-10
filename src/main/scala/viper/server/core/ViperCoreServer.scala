@@ -11,7 +11,7 @@ import akka.actor.ActorRef
 import akka.util.Timeout
 import ch.qos.logback.classic.Logger
 import viper.server.ViperConfig
-import viper.server.vsi.{AstHandle, AstJobId, VerJobId, VerificationServer}
+import viper.server.vsi.{AstHandle, AstJobId, Envelope, VerJobId, VerificationServer}
 import viper.silver.ast.Program
 import viper.silver.ast.utility.FileLoader
 import viper.silver.logger.ViperLogger
@@ -53,6 +53,9 @@ abstract class ViperCoreServer(val config: ViperConfig)(implicit val executor: V
     */
   def start(): Future[Done] = {
     ViperCache.initialize(globalLogger, config.backendSpecificCache(), config.cacheFile.toOption)
+    // a server that is started again gets a new one: an engine that was stopped stays stopped
+    engine = new JobEngine(config.maximumActiveJobs(), executor, (e: Envelope) => unpack(e),
+      (what, cause) => globalLogger.error(what, cause))
     start(config.maximumActiveJobs()) map { _ =>
       globalLogger.info(s"ViperCoreServer has started.")
       Done
@@ -125,6 +128,55 @@ abstract class ViperCoreServer(val config: ViperConfig)(implicit val executor: V
     ver_id
   }
 
+  // --- Jobs that report to a listener ---
+  // They are run by a `JobEngine` and have nothing to do with the jobs above, which have ids and
+  // streams: `--maximumActiveJobs` applies to each of the two on its own.
+
+  /** created by `start`. A submission that races a `stop` is refused by the engine itself, or its job is cancelled. */
+  @volatile private var engine: JobEngine = _
+
+  private[server] def jobEngine: JobEngine = {
+    if (!isRunning) {
+      throw new IllegalStateException("Instance of ViperCoreServer already stopped")
+    }
+    engine
+  }
+
+  /** Parses, type-checks and translates `file`. The job starts at once and reports to `listener`.
+    * Its result is the program, or None if the file has errors, which are reported as messages.
+    * Returns None if as many AST jobs are active as `--maximumActiveJobs` allows. Throws
+    * `IllegalStateException` if the server is not running. If the job cannot be started, e.g.
+    * because the executor has been shut down, the call throws, nothing is left behind and the
+    * listener is not called.
+    */
+  def requestAst(file: String, backend_config: ViperBackendConfig, listener: JobListener[Option[Program]],
+                 localLogger: Option[Logger], loader: Option[FileLoader]): Option[Job[Option[Program]]] = {
+    val logger = combineLoggers(localLogger)
+    val task = new AstWorker(file, backend_config.toList, logger, config, loader)(executor)
+    logged("AST", jobEngine.submit(JobKind.Ast, task, listener), logger)
+  }
+
+  /** Verifies `program` with the given backend. The job starts at once and reports to `listener`.
+    * Returns None if as many verification jobs are active as `--maximumActiveJobs` allows; throws
+    * like `requestAst`.
+    */
+  def verify(programId: String, backend_config: ViperBackendConfig, program: Program, listener: JobListener[Unit],
+             localLogger: Option[Logger]): Option[Job[Unit]] = {
+    require(program != null && backend_config != null)
+    val logger = combineLoggers(localLogger)
+    val task = new VerificationWorker(backend_config.toList, programId, program, logger, config)(executor)
+    logged("verification", jobEngine.submit(JobKind.Verification, task, listener), logger)
+  }
+
+  private def logged[R](kind: String, job: Option[Job[R]], logger: Logger): Option[Job[R]] = {
+    job match {
+      case Some(j) => logger.info(s"The $kind process #${j.id} has successfully started.")
+      case None => logger.error(s"Could not start the $kind process. " +
+        s"The maximum number of active $kind jobs are currently running (${config.maximumActiveJobs()}).")
+    }
+    job
+  }
+
   override def streamMessages(jid: VerJobId, clientActor: ActorRef, include_ast: Boolean): Option[Future[Done]] = {
     globalLogger.info(s"Streaming results for job #${jid.id}.")
     super.streamMessages(jid, clientActor, include_ast)
@@ -164,8 +216,15 @@ abstract class ViperCoreServer(val config: ViperConfig)(implicit val executor: V
     }
   }
 
+  /** Stops the server: all jobs are told to stop, without waiting for them, and no job is
+    * accepted afterwards. The actor system and the executor are not terminated; they are the
+    * responsibility of the caller. Throws `IllegalStateException` on a server that is not
+    * running.
+    */
   override def stop(): Future[List[String]] = {
     globalLogger.info(s"Stopping ViperCoreServer")
-    super.stop()
+    val replies = super.stop()
+    engine.stop()
+    replies
   }
 }

@@ -68,8 +68,21 @@ abstract class MessageStreamingTask[T] extends Callable[T] with Post {
   private var q_actor: ActorRef = _
   private var hasEnded: Boolean = false
 
+  /** Where this task's messages go when a job runs it that reports to a listener (see
+    * `viper.server.core.JobEngine`); null means the queue actor. With a sink the engine reports the task's end itself, and
+    * `registerTaskEnd` only closes this task for further messages.
+    */
+  private var sink: Envelope => Unit = _
+
+  private[server] final def setSink(messageSink: Envelope => Unit): Unit = {
+    if (sink != null || q_actor != null) {
+      throw new IllegalStateException("cannot set message sink - this task already has a receiver for its messages")
+    }
+    sink = messageSink
+  }
+
   final def setQueueActor(actor: ActorRef): Unit = {
-    if (q_actor != null) {
+    if (q_actor != null || sink != null) {
       throw new IllegalStateException("cannot set queue actor - a queue actor has already been set")
     }
 
@@ -91,6 +104,16 @@ abstract class MessageStreamingTask[T] extends Callable[T] with Post {
     }
 
     logger.trace(s"enqueueMessage: $msg")
+    if (sink != null) {
+      try {
+        sink(msg)
+      } catch {
+        case ex: Exception =>
+          logger.error(s"exception in enqueueMessage occurred: $ex")
+          throw ex
+      }
+      return
+    }
     implicit val askTimeout: Timeout = Timeout(5000 milliseconds)
     // answer is a future that will resolve with the actor's response to the BackendReport request
     val answer = (q_actor ? TaskProtocol.BackendReport(msg)).mapTo[Future[QueueOfferResult]]
@@ -125,6 +148,8 @@ abstract class MessageStreamingTask[T] extends Callable[T] with Post {
 
     hasEnded = true
     logger.trace(s"registerTaskEnd: $success")
-    q_actor ! TaskProtocol.FinalBackendReport(success)
+    if (sink == null) {
+      q_actor ! TaskProtocol.FinalBackendReport(success)
+    }
   }
 }

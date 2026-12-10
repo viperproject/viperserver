@@ -37,7 +37,8 @@ trait ViperLanguageServer extends LanguageServer {
 
 /** A scripted IDE: an LSP4J client that is connected to a ViperServer over a socket, does what a
   * test tells it, answers the server's requests the way the Viper IDE does, and keeps everything
-  * the server sends in the order of arrival.
+  * the server sends in the order of arrival: its notifications, its requests, and its answers to
+  * the requests of the test.
   */
 final class LspClient(port: Int) extends AutoCloseable {
 
@@ -47,10 +48,9 @@ final class LspClient(port: Int) extends AutoCloseable {
   private val startedAt = System.nanoTime()
   private val received = ArrayBuffer[Received]()
   private var logLines = 0
+  private var requests = 0
   private val texts = mutable.Map[String, String]()
   private val versions = mutable.Map[String, Int]()
-  private val verifiesSent = mutable.Map[String, Int]().withDefaultValue(0)
-  private val verifiesGivenUp = mutable.Map[String, Int]().withDefaultValue(0)
 
   // LSP4J reports the end of a connection with a stack trace, also when the test ends it
   private val quietLogger = java.util.logging.Logger.getLogger("org.eclipse.lsp4j.jsonrpc.json.StreamMessageProducer")
@@ -84,7 +84,7 @@ final class LspClient(port: Int) extends AutoCloseable {
     @JsonNotification("window/logMessage")
     def logMessage(p: MessageParams): Unit = if (p != null) received.synchronized { logLines += 1 }
 
-    // the server asks the IDE to fetch these again whenever a parse has given it new data
+    // the server asks the IDE to fetch these again when a parse has given it other data
     @JsonRequest("workspace/codeLens/refresh")
     def refreshCodeLenses(): CompletableFuture[JsonElement] = { record(ServerRequest(_, "workspace/codeLens/refresh", "")); done(null) }
 
@@ -124,9 +124,11 @@ final class LspClient(port: Int) extends AutoCloseable {
       done(answer)
     }
 
+    // the IDE pins the named files to the root, and answers with nothing
     @JsonRequest("SetupProject")
     def setupProject(p: JsonObject): CompletableFuture[JsonElement] = {
-      record(ServerRequest(_, "SetupProject", p.toString))
+      val others = Option(p.get("otherUris")).filter(_.isJsonArray).map(_.getAsJsonArray.asScala.toSeq.map(_.getAsString)).getOrElse(Seq.empty)
+      record(SetupProject(_, string(p, "projectUri").getOrElse(""), others))
       done(null)
     }
 
@@ -160,21 +162,21 @@ final class LspClient(port: Int) extends AutoCloseable {
   // ---------------------------------------------------------------------------------------------
   // what the server has sent
 
-  /** the number of messages received so far: a point in time to wait from */
+  /** the number of messages received so far: a point in time to wait from, and the place of the next message */
   def mark: Int = received.synchronized(received.size)
 
   def events(from: Int = 0): Seq[Received] = received.synchronized(received.drop(from).toList)
 
   def logCount: Int = received.synchronized(logLines)
 
-  /** The first message since `from` that `pick` is defined for; waits for it. */
-  def await[T](what: String, from: Int, timeoutMs: Long = 60000)(pick: PartialFunction[Received, T]): T = {
+  /** The first message since `from` that `pick` is defined for, and its place; waits for it. */
+  private def find[T](what: String, from: Int, timeoutMs: Long)(pick: PartialFunction[Received, T]): (Int, T) = {
     val deadline = System.currentTimeMillis() + timeoutMs
     var next = from
     received.synchronized {
       while (true) {
         while (next < received.size) {
-          if (pick.isDefinedAt(received(next))) return pick(received(next))
+          if (pick.isDefinedAt(received(next))) return (next, pick(received(next)))
           next += 1
         }
         val remaining = deadline - System.currentTimeMillis()
@@ -186,6 +188,20 @@ final class LspClient(port: Int) extends AutoCloseable {
       throw new IllegalStateException("unreachable")
     }
   }
+
+  /** The first message since `from` that `pick` is defined for; waits for it. */
+  def await[T](what: String, from: Int, timeoutMs: Long = 60000)(pick: PartialFunction[Received, T]): T =
+    find(what, from, timeoutMs)(pick)._2
+
+  /** The place of the first message since `from` that `pick` is defined for, counted as `mark`
+    * counts; waits for it. Of two messages, the one with the smaller place arrived first.
+    */
+  def placeOf(what: String, from: Int, timeoutMs: Long = 60000)(pick: PartialFunction[Received, Any]): Int =
+    find(what, from, timeoutMs)(pick)._1
+
+  /** The place of the answer to `request` among what the server has sent; waits for it. */
+  def placeOfAnswer(request: Pending[_], timeoutMs: Long = 60000): Int =
+    find(s"the answer to the request for ${request.what}", 0, timeoutMs) { case a: Answer if a.id == request.id => a }._1
 
   /** Waits until the server has sent nothing for `quietMs`. */
   def awaitQuiet(quietMs: Long = 500, timeoutMs: Long = 60000): Unit = {
@@ -216,6 +232,24 @@ final class LspClient(port: Int) extends AutoCloseable {
     server.initialized(new InitializedParams())
   }
 
+  /** Returns when the server has read everything that was sent before: it reads one message
+    * after the other, and this is a request that it answers as it reads it.
+    */
+  def sync(timeoutMs: Long = 60000): Unit = {
+    val request = new JsonObject()
+    request.addProperty("clientVersion", "5.0.0")
+    server.getVersion(request).get(timeoutMs, TimeUnit.MILLISECONDS)
+  }
+
+  /** the text that the editor has of an open file */
+  def text(file: Path): String = texts(uriOf(file))
+
+  /** the range of the whole text of an open file */
+  private def whole(uri: String): Range = {
+    val lines = texts(uri).split("\n", -1)
+    new Range(new Position(0, 0), new Position(lines.length - 1, lines.last.length))
+  }
+
   def open(file: Path, text: String): Unit = {
     val uri = uriOf(file)
     texts(uri) = text
@@ -226,13 +260,38 @@ final class LspClient(port: Int) extends AutoCloseable {
   /** replaces the whole text of an open file, as one edit */
   def edit(file: Path, newText: String): Unit = {
     val uri = uriOf(file)
-    val oldLines = texts(uri).split("\n", -1)
-    val whole = new Range(new Position(0, 0), new Position(oldLines.length - 1, oldLines.last.length))
+    val range = whole(uri)
     texts(uri) = newText
     versions(uri) += 1
     server.getTextDocumentService.didChange(new DidChangeTextDocumentParams(
       new VersionedTextDocumentIdentifier(uri, versions(uri)),
-      java.util.List.of(new TextDocumentContentChangeEvent(whole, newText))))
+      java.util.List.of(new TextDocumentContentChangeEvent(range, newText))))
+  }
+
+  /** Replaces a part of the text of an open file, as one edit: from `start` up to `end`, each a
+    * line and a character in it, both counted from 0. The rest of the text is not part of the
+    * edit, so what the server knows about it can move with the edit.
+    */
+  def change(file: Path, start: (Int, Int), end: (Int, Int), newText: String): Unit = {
+    val uri = uriOf(file)
+    val old = texts(uri)
+    def offset(position: (Int, Int)): Int = old.split("\n", -1).take(position._1).map(_.length + 1).sum + position._2
+    texts(uri) = old.substring(0, offset(start)) + newText + old.substring(offset(end))
+    versions(uri) += 1
+    server.getTextDocumentService.didChange(new DidChangeTextDocumentParams(
+      new VersionedTextDocumentIdentifier(uri, versions(uri)),
+      java.util.List.of(new TextDocumentContentChangeEvent(
+        new Range(new Position(start._1, start._2), new Position(end._1, end._2)), newText))))
+  }
+
+  /** types `newText` into an open file at a line and a character in it, both counted from 0 */
+  def insert(file: Path, line: Int, character: Int, newText: String): Unit =
+    change(file, (line, character), (line, character), newText)
+
+  /** types `newText` at the end of an open file */
+  def append(file: Path, newText: String): Unit = {
+    val end = whole(uriOf(file)).getEnd
+    insert(file, end.getLine, end.getCharacter, newText)
   }
 
   def close(file: Path): Unit = {
@@ -241,7 +300,7 @@ final class LspClient(port: Int) extends AutoCloseable {
     server.getTextDocumentService.didClose(new DidCloseTextDocumentParams(new TextDocumentIdentifier(uri)))
   }
 
-  /** `Verify` as the IDE sends it: with the file's current text */
+  /** `Verify` as the IDE sends it: with the file's current text, unless a test gives it another one */
   def verify(file: Path, backend: String = "silicon", customArgs: String = "--disableCaching", text: Option[String] = None): Unit = {
     val uri = uriOf(file)
     val params = new JsonObject()
@@ -251,44 +310,171 @@ final class LspClient(port: Int) extends AutoCloseable {
     params.addProperty("workspace", "")
     params.addProperty("backend", backend)
     params.addProperty("customArgs", customArgs)
-    received.synchronized { verifiesSent(uri) += 1 }
     server.verify(params)
   }
 
-  /** `StopVerification`; None if the server does not answer in time */
-  def stop(file: Path, timeoutMs: Long = 30000): Option[Boolean] = {
+  // ---------------------------------------------------------------------------------------------
+  // requests: each is sent without waiting for its answer
+
+  /** Sends a request and returns at once. When the answer arrives it is noted among what the
+    * server has sent, as an [[Answer]], so that a test can tell what came before it and what
+    * after it. `read` makes of the answer what a test looks at.
+    */
+  private def ask[A, T](what: String)(send: => CompletableFuture[A])(read: A => T): Pending[T] = {
+    val id = received.synchronized { requests += 1; requests }
+    val answer = send.thenApply[T]((a: A) => read(a))
+      .whenComplete((_: T, error: Throwable) => record(at => Answer(at, id, what, error == null)))
+    new Pending(id, what, answer)
+  }
+
+  private def document(file: Path): TextDocumentIdentifier = new TextDocumentIdentifier(uriOf(file))
+
+  private def list[A](answer: java.util.List[_ <: A]): Seq[A] = if (answer == null) Seq.empty else answer.asScala.toSeq
+
+  /** the names of the symbols the server lists for `file`, nested ones included */
+  def symbolsRequest(file: Path): Pending[Seq[String]] = {
+    def names(symbol: DocumentSymbol): Seq[String] =
+      symbol.getName +: Option(symbol.getChildren).map(_.asScala.toSeq.flatMap(names)).getOrElse(Seq.empty)
+    ask(s"the outline of ${file.getFileName}")(server.getTextDocumentService.documentSymbol(new DocumentSymbolParams(document(file)))) { answer =>
+      Option(answer).map(_.asScala.toSeq).getOrElse(Seq.empty).flatMap { symbol =>
+        if (symbol.isLeft) Seq(symbol.getLeft.getName) else names(symbol.getRight)
+      }
+    }
+  }
+
+  /** where the server says the name at this position is defined: the file's URI and the line, both counted from 0 */
+  def definitionRequest(file: Path, line: Int, character: Int): Pending[Seq[(String, Int)]] =
+    ask(s"the definition at $line:$character of ${file.getFileName}")(
+      server.getTextDocumentService.definition(new DefinitionParams(document(file), new Position(line, character)))) { answer =>
+      if (answer == null) Seq.empty[(String, Int)]
+      else if (answer.isLeft) answer.getLeft.asScala.toSeq.map(l => (l.getUri, l.getRange.getStart.getLine))
+      else answer.getRight.asScala.toSeq.map(l => (l.getTargetUri, l.getTargetSelectionRange.getStart.getLine))
+    }
+
+  /** what the server shows for the name at this position, if anything */
+  def hoverRequest(file: Path, line: Int, character: Int): Pending[Option[String]] =
+    ask(s"the hover at $line:$character of ${file.getFileName}")(
+      server.getTextDocumentService.hover(new HoverParams(document(file), new Position(line, character)))) { answer =>
+      Option(answer).map(hover => String.valueOf(hover.getContents.get))
+    }
+
+  /** the lines of `file` on which the server highlights the name at this position */
+  def highlightsRequest(file: Path, line: Int, character: Int): Pending[Seq[Int]] =
+    ask(s"the highlights for $line:$character of ${file.getFileName}")(
+      server.getTextDocumentService.documentHighlight(new DocumentHighlightParams(document(file), new Position(line, character)))) { answer =>
+      list[DocumentHighlight](answer).map(_.getRange.getStart.getLine)
+    }
+
+  /** where the server says the name at this position is used, its declaration included: the file's URI and the line */
+  def referencesRequest(file: Path, line: Int, character: Int): Pending[Seq[(String, Int)]] =
+    ask(s"the references to $line:$character of ${file.getFileName}")(
+      server.getTextDocumentService.references(new ReferenceParams(document(file), new Position(line, character), new ReferenceContext(true)))) { answer =>
+      list[Location](answer).map(l => (l.getUri, l.getRange.getStart.getLine))
+    }
+
+  /** the numbers that encode the highlighting of `file`, five for each token */
+  def semanticTokensRequest(file: Path): Pending[Seq[Int]] =
+    ask(s"the highlighting of ${file.getFileName}")(
+      server.getTextDocumentService.semanticTokensFull(new SemanticTokensParams(document(file)))) { answer =>
+      if (answer == null || answer.getData == null) Seq.empty[Int] else answer.getData.asScala.toSeq.map(_.intValue)
+    }
+
+  /** the labels of the inlay hints of the whole of `file` */
+  def inlayHintsRequest(file: Path): Pending[Seq[String]] =
+    ask(s"the inlay hints of ${file.getFileName}")(
+      server.getTextDocumentService.inlayHint(new InlayHintParams(document(file), whole(uriOf(file))))) { answer =>
+      list[InlayHint](answer).map { hint =>
+        if (hint.getLabel.isLeft) hint.getLabel.getLeft else hint.getLabel.getRight.asScala.toSeq.map(_.getValue).mkString
+      }
+    }
+
+  /** how many code lenses the server has for `file` */
+  def codeLensRequest(file: Path): Pending[Int] =
+    ask(s"the code lenses of ${file.getFileName}")(
+      server.getTextDocumentService.codeLens(new CodeLensParams(document(file)))) { answer =>
+      list[CodeLens](answer).size
+    }
+
+  /** the first and the last line of each part of `file` that can be folded */
+  def foldingRequest(file: Path): Pending[Seq[(Int, Int)]] =
+    ask(s"the folding ranges of ${file.getFileName}")(
+      server.getTextDocumentService.foldingRange(new FoldingRangeRequestParams(document(file)))) { answer =>
+      list[FoldingRange](answer).map(range => (range.getStartLine, range.getEndLine))
+    }
+
+  /** the targets of the links in `file` */
+  def linksRequest(file: Path): Pending[Seq[String]] =
+    ask(s"the links of ${file.getFileName}")(
+      server.getTextDocumentService.documentLink(new DocumentLinkParams(document(file)))) { answer =>
+      list[DocumentLink](answer).map(link => String.valueOf(link.getTarget))
+    }
+
+  /** whether the server says that there is a name at this position that can be renamed */
+  def prepareRenameRequest(file: Path, line: Int, character: Int): Pending[Boolean] =
+    ask(s"the name to rename at $line:$character of ${file.getFileName}")(
+      server.getTextDocumentService.prepareRename(new PrepareRenameParams(document(file), new Position(line, character)))) { answer =>
+      answer != null
+    }
+
+  /** how many edits in which file the server makes to rename the name at this position, by the file's URI */
+  def renameRequest(file: Path, line: Int, character: Int, newName: String): Pending[Map[String, Int]] =
+    ask(s"the renaming of $line:$character of ${file.getFileName}")(
+      server.getTextDocumentService.rename(new RenameParams(document(file), new Position(line, character), newName))) { answer =>
+      if (answer == null || answer.getChanges == null) Map.empty[String, Int]
+      else answer.getChanges.asScala.toSeq.map(change => (change._1, change._2.size)).toMap
+    }
+
+  /** the labels of what the server proposes at this position */
+  def completionRequest(file: Path, line: Int, character: Int): Pending[Seq[String]] =
+    ask(s"the completion at $line:$character of ${file.getFileName}")(
+      server.getTextDocumentService.completion(
+        new CompletionParams(document(file), new Position(line, character), new CompletionContext(CompletionTriggerKind.Invoked)))) { answer =>
+      if (answer == null) Seq.empty[String]
+      else if (answer.isLeft) answer.getLeft.asScala.toSeq.map(_.getLabel)
+      else answer.getRight.getItems.asScala.toSeq.map(_.getLabel)
+    }
+
+  /** the signatures the server shows for the call at this position */
+  def signatureHelpRequest(file: Path, line: Int, character: Int): Pending[Seq[String]] =
+    ask(s"the signature help at $line:$character of ${file.getFileName}")(
+      server.getTextDocumentService.signatureHelp(new SignatureHelpParams(document(file), new Position(line, character)))) { answer =>
+      if (answer == null || answer.getSignatures == null) Seq.empty[String] else answer.getSignatures.asScala.toSeq.map(_.getLabel)
+    }
+
+  /** how many code actions the server offers for the start of this line; None if it answers with no list */
+  def codeActionRequest(file: Path, line: Int): Pending[Option[Int]] =
+    ask(s"the code actions for line $line of ${file.getFileName}")(
+      server.getTextDocumentService.codeAction(new CodeActionParams(
+        document(file), new Range(new Position(line, 0), new Position(line, 0)), new CodeActionContext(new java.util.ArrayList[Diagnostic]())))) { answer =>
+      Option(answer).map(_.size)
+    }
+
+  /** Format Document: the edits that the server wants made to the text of `file`; see [[LspClient.applied]] */
+  def formatRequest(file: Path): Pending[Seq[TextEdit]] =
+    ask(s"the formatting of ${file.getFileName}")(
+      server.getTextDocumentService.formatting(new DocumentFormattingParams(document(file), new FormattingOptions(2, true)))) { answer =>
+      list[TextEdit](answer)
+    }
+
+  /** `StopVerification`: the `success` of the server's answer */
+  def stopRequest(file: Path): Pending[Boolean] = {
     val request = new JsonObject()
     request.addProperty("uri", uriOf(file))
-    try {
-      Some(server.stopVerification(request).get(timeoutMs, TimeUnit.MILLISECONDS).get("success").getAsBoolean)
-    } catch {
-      case _: TimeoutException => None
-    }
+    ask(s"the stop of ${file.getFileName}")(server.stopVerification(request))(answer => answer.get("success").getAsBoolean)
   }
 
-  /** Notes that the test has stopped the running verification of `file`, with `StopVerification`
-    * or by closing the file. The server answers such a `Verify` with no verdict. */
-  def stoppedVerify(file: Path): Unit = received.synchronized { verifiesGivenUp(uriOf(file)) += 1 }
+  // ---------------------------------------------------------------------------------------------
+  // requests whose answer is waited for
 
-  /** Notes that the test has sent another `Verify` while the one of `file` was not answered yet.
-    * The server gives the earlier one up. */
-  def supersededVerify(file: Path): Unit = stoppedVerify(file)
+  /** the names of the symbols the server lists for `file`, nested ones included */
+  def symbolNames(file: Path, timeoutMs: Long = 30000): Seq[String] = symbolsRequest(file).get(timeoutMs)
 
-  /** how many `Verify` of a file the test has stopped or replaced */
-  def givenUp(uri: String): Int = received.synchronized(verifiesGivenUp(uri))
+  /** where the server says the name at this position is defined: the file's URI and the line, both counted from 0 */
+  def definitionsAt(file: Path, line: Int, character: Int, timeoutMs: Long = 30000): Seq[(String, Int)] =
+    definitionRequest(file, line, character).get(timeoutMs)
 
-  /** for each file, how many `Verify` were sent and how many were answered: with a result or with
-    * `VerificationNotStarted` */
-  def verifiesAndAnswers: Map[String, (Int, Int)] = received.synchronized {
-    verifiesSent.toMap.map { case (uri, sent) =>
-      val answers = received.count {
-        case s: StateChange => s.isResult && s.uri.contains(uri)
-        case NotStarted(_, u) => u == uri
-        case _ => false
-      }
-      uri -> (sent, answers)
-    }
-  }
+  /** `StopVerification`; None if the server does not answer in time */
+  def stop(file: Path, timeoutMs: Long = 30000): Option[Boolean] = stopRequest(file).within(timeoutMs)
 
   /** closes the connection without a word, as an IDE that crashes */
   override def close(): Unit = {
@@ -307,12 +493,54 @@ object LspClient {
 
   def uriOf(file: Path): String = file.toUri.toString
 
+  /** `text` after the edits of an answer were made to it, as an editor makes them: each replaces
+    * a range of the text as it was, and a position behind the end of a line or of the text means
+    * that end.
+    */
+  def applied(text: String, edits: Seq[TextEdit]): String = {
+    // where each line starts; one entry more than there are lines
+    val starts = text.split("\n", -1).scanLeft(0)(_ + _.length + 1)
+    def offset(position: Position): Int =
+      if (position.getLine >= starts.length - 1) text.length
+      else math.min(starts(position.getLine).toLong + position.getCharacter, starts(position.getLine + 1) - 1L).toInt
+    edits.sortBy(edit => -offset(edit.getRange.getStart)).foldLeft(text) { (result, edit) =>
+      result.substring(0, offset(edit.getRange.getStart)) + edit.getNewText + result.substring(offset(edit.getRange.getEnd))
+    }
+  }
+
+  /** A request to the server that it may not have answered yet: `what` says in words what was
+    * asked for. Its answer is found among what the server has sent by `id`.
+    */
+  final class Pending[T](val id: Int, val what: String, answer: CompletableFuture[T]) {
+
+    /** whether the server has answered, be it with an error */
+    def isAnswered: Boolean = answer.isDone
+
+    /** waits for the answer, be it an error; false if there is none in time */
+    def awaitAnswer(timeoutMs: Long): Boolean =
+      try {
+        answer.get(timeoutMs, TimeUnit.MILLISECONDS)
+        true
+      } catch {
+        case _: TimeoutException => false
+        case _: java.util.concurrent.ExecutionException => true
+      }
+
+    /** the answer; None if the server does not answer in time */
+    def within(timeoutMs: Long): Option[T] =
+      try Some(answer.get(timeoutMs, TimeUnit.MILLISECONDS)) catch { case _: TimeoutException => None }
+
+    /** the answer; fails if the server does not answer in time */
+    def get(timeoutMs: Long = 30000): T =
+      within(timeoutMs).getOrElse(throw new AssertionError(s"within $timeoutMs ms the server did not answer the request for $what"))
+  }
+
   /** something the server sent, with the time since the client connected, in milliseconds */
   sealed trait Received { def at: Long }
 
   final case class StateChange(at: Long, state: String, success: String, uri: Option[String], filename: Option[String],
                                verificationCompleted: Double, progress: Double, time: Double, error: String) extends Received {
-    /** the notification that ends a `Verify` */
+    /** the notification that ends a `Verify` with a verdict */
     def isResult: Boolean = state == "Ready" && verificationCompleted == 1.0
     override def toString: String = s"StateChange($state" + (if (success != "NA") s", $success" else "") +
       uri.map(u => s", uri=${u.split('/').last}").getOrElse("") + filename.map(f => s", filename=$f").getOrElse("") +
@@ -331,7 +559,17 @@ object LspClient {
     override def toString: String = s"Unhandled($msgType)"
   }
 
+  /** the server's request `SetupProject`: the files that it pins to the root `root`, all by their URIs */
+  final case class SetupProject(at: Long, root: String, others: Seq[String]) extends Received {
+    override def toString: String = s"SetupProject(${root.split('/').last}: ${others.map(_.split('/').last).mkString(", ")})"
+  }
+
   final case class ServerRequest(at: Long, method: String, params: String) extends Received
+
+  /** the server's answer to the request of a test that [[Pending]] `id` stands for; `ok` is false for an error */
+  final case class Answer(at: Long, id: Int, what: String, ok: Boolean) extends Received {
+    override def toString: String = s"Answer($what" + (if (ok) "" else ", an error") + ")"
+  }
 
   final case class Other(at: Long, method: String, params: String) extends Received
 }

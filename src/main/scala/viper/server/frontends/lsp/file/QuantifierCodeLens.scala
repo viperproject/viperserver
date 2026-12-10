@@ -68,7 +68,8 @@ trait QuantifierCodeLens extends ProjectAware {
 
   private def doRefresh(): Unit = {
     Locker.synchronized {
-      changed.foreach(uri => getInProject(uri).codeLensContainer.onUpdate())
+      // the IDE fetches code lenses again only when it is asked to
+      if (changed.nonEmpty) coordinator.client.foreach(_.refreshCodeLenses())
       changed.clear()
       lastRefresh = System.currentTimeMillis()
     }

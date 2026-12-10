@@ -39,7 +39,7 @@ trait Manager {
 
   def getDiagnostic(): Seq[lsp4j.Diagnostic]
   def addDiagnostic(first: Boolean)(vs: Seq[Diagnostic]): Unit
-  def resetDiagnostics(first: Boolean): Unit
+  def replaceDiagnostics(first: Boolean, vs: Seq[Diagnostic]): Unit
 
   def getDocumentSymbol(): Seq[lsp4j.DocumentSymbol]
   def addDocumentSymbol(first: Boolean)(vs: Seq[lsp.DocumentSymbol]): Unit
@@ -92,10 +92,15 @@ trait StandardManager extends Manager {
   def resetContainers(first: Boolean): Unit = {
     containers.foreach(_.reset(first))
   }
+  /** The diagnostics are not among `containers`: a new parse result replaces the other feature
+    * data, but the diagnostics have their two parts, each replaced by the next of its kind. They
+    * follow the edits like the rest.
+    */
   def handleContentChange(range: Range, text: String): Unit = {
     content.handleChange(range, text)
-    containers.foreach(_.resetModifiedFlag())
-    containers.foreach(_.updatePositions(range, text))
+    val moved = containers.toSeq :+ diagnosticContainer
+    moved.foreach(_.resetModifiedFlag())
+    moved.foreach(_.updatePositions(range, text))
   }
 
   private def add[V <: lsp.HasRangePositions](c: utility.LspContainer[_, _, V, _, _], first: Boolean, vs: Seq[V]): Unit = {
@@ -106,7 +111,7 @@ trait StandardManager extends Manager {
 
   // CodeLens
   type CodeLensContainer = utility.StageArrayContainer.ArrayContainer[lsp.CodeLens, lsp4j.CodeLens]
-  val codeLensContainer: CodeLensContainer = utility.LspContainer(utility.CodeLensTranslator, if (coordinator.client.isDefined) coordinator.client.get.refreshCodeLenses else () => {})
+  val codeLensContainer: CodeLensContainer = utility.LspContainer(utility.CodeLensTranslator)
   containers.addOne(codeLensContainer)
   def getCodeLens() = codeLensContainer.get(())
   def addCodeLens(first: Boolean)(vs: Seq[lsp.CodeLens]): Unit = add(codeLensContainer, first, vs)
@@ -114,15 +119,19 @@ trait StandardManager extends Manager {
   // Diagnostic
   type DiagnosticContainer = utility.StageArrayContainer.ArrayContainer[Diagnostic, lsp4j.Diagnostic]
   val diagnosticContainer: DiagnosticContainer = utility.LspContainer(utility.DiagnosticTranslator, publishDiags)
-  private def publishDiags(): Unit = {
-    val diagnosticParams = new PublishDiagnosticsParams(file.file_uri, getDiagnostic().distinct.asJava)
-    coordinator.client.map{_.publishDiagnostics(diagnosticParams)}
+  /** Publishes the file's diagnostics. For a file that is a root, only its own manager does: a
+    * root that imports it has a manager for it too.
+    */
+  def publishDiags(): Unit = if (coordinator.publishes(this)) {
+    coordinator.client.map{_.publishDiagnostics(new PublishDiagnosticsParams(file.file_uri, getDiagnostic().distinct.asJava))}
   }
-  // containers.addOne(diagnosticContainer)
   def getDiagnostic() = diagnosticContainer.get(())
   def addDiagnostic(first: Boolean)(vs: Seq[Diagnostic]): Unit = add(diagnosticContainer, first, vs)
   def removeDiagnostics() = diagnosticContainer.resetAll()
-  def resetDiagnostics(first: Boolean): Unit = diagnosticContainer.reset(first)
+  /** Puts `vs` in place of the diagnostics of the parse (`first`) or of the verification, and
+    * publishes the file's diagnostics.
+    */
+  def replaceDiagnostics(first: Boolean, vs: Seq[Diagnostic]): Unit = diagnosticContainer.replace(first, vs)
 
   // DocumentSymbol
   type DocumentSymbolContainer = utility.StageArrayContainer.ArrayContainer[lsp.DocumentSymbol, lsp4j.DocumentSymbol]
@@ -159,14 +168,14 @@ trait StandardManager extends Manager {
 
   // InlayHint
   type InlayHintContainer = utility.StageArrayContainer.ArrayContainer[lsp.InlayHint, lsp4j.InlayHint]
-  val inlayHintContainer: InlayHintContainer = utility.LspContainer(utility.InlayHintTranslator, if(coordinator.client.isDefined) coordinator.client.get.refreshInlayHints else () => {})
+  val inlayHintContainer: InlayHintContainer = utility.LspContainer(utility.InlayHintTranslator)
   containers.addOne(inlayHintContainer)
   def getInlayHint() = inlayHintContainer.get(())
   def addInlayHint(first: Boolean)(vs: Seq[lsp.InlayHint]): Unit = add(inlayHintContainer, first, vs)
 
   // SemanticHighlight
   type SemanticHighlightContainer = utility.StageArrayContainer.ArrayContainer[lsp.SemanticHighlight, Lsp4jSemanticHighlight]
-  val semanticHighlightContainer: SemanticHighlightContainer = utility.LspContainer(utility.SemanticHighlightTranslator, if(coordinator.client.isDefined) coordinator.client.get.refreshSemanticTokens else () => {})
+  val semanticHighlightContainer: SemanticHighlightContainer = utility.LspContainer(utility.SemanticHighlightTranslator)
   containers.addOne(semanticHighlightContainer)
   def getSemanticHighlight() = semanticHighlightContainer.get(())
   def addSemanticHighlight(first: Boolean)(vs: Seq[lsp.SemanticHighlight]): Unit = add(semanticHighlightContainer, first, vs)
@@ -198,7 +207,12 @@ trait StandardManager extends Manager {
  *  Owned by the `ProjectManager` of the root file, which holds a `LeafManager` for all imported files.
  *  See documentation of `ClientCoordinator`.
 */
-case class LeafManager(file: PathInfo, coordinator: ClientCoordinator, content: FileContent) extends StandardManager with FindReferencesManager
+case class LeafManager(file: PathInfo, coordinator: ClientCoordinator, content: FileContent) extends StandardManager with FindReferencesManager {
+  /** The version of this file that the last parse of the root read, or None if it read the file
+    * from disk. Together, the managers of a project say which texts the root's record is of.
+    */
+  var parsed: Option[TextVersion] = None
+}
 object LeafManager {
   def apply(uri: String, content: String, coordinator: ClientCoordinator): LeafManager = {
     val file = PathInfo(uri)

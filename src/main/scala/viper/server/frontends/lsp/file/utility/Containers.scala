@@ -190,6 +190,13 @@ case class LspContainer[+C <: StageContainer[K, V, I], K, V <: HasRangePositions
     onUpdate()
   }
 
+  /** puts `vs` in place of what the stage holds, and tells `onUpdate` once */
+  def replace(first: Boolean, vs: Seq[V]): Unit = {
+    val stage = toPhase(first)
+    stage.reset()
+    vs.foreach(stage.add)
+    onUpdate()
+  }
   def receive(first: Boolean, v: V): (Int, I) = {
     toPhase(first).add(v)
   }
