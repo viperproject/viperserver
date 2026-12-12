@@ -211,7 +211,7 @@ jobs:
         if: startsWith(matrix.os, 'windows')
         run: |
           curl -L --silent --show-error --fail https://github.com/Z3Prover/z3/releases/download/z3-${{ env.Z3_VERSION }}/z3-${{ env.Z3_VERSION }}-x64-win.zip --output z3.zip
-          unzip z3.zip -d z3/
+          7z x z3.zip -oz3
           echo "$GITHUB_WORKSPACE/z3/z3-${{ env.Z3_VERSION }}-x64-win/bin" >> $GITHUB_PATH
           echo "Z3_EXE=$GITHUB_WORKSPACE/z3/z3-${{ env.Z3_VERSION }}-x64-win/bin/z3.exe" >> $GITHUB_ENV
         shell: bash
@@ -238,7 +238,7 @@ jobs:
         if: startsWith(matrix.os, 'windows')
         run: |
           curl -L --silent --show-error --fail ${{ env.WIN_BOOGIE_URL }} --output boogie-win.zip
-          unzip boogie-win.zip -d boogie-win
+          7z x boogie-win.zip -oboogie-win
           echo "$GITHUB_WORKSPACE/boogie-win/binaries-win" >> $GITHUB_PATH
           echo "BOOGIE_EXE=$GITHUB_WORKSPACE/boogie-win/binaries-win/Boogie.exe" >> $GITHUB_ENV
         shell: bash
