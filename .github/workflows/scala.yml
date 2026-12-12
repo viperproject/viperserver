@@ -211,8 +211,6 @@ jobs:
         if: startsWith(matrix.os, 'windows')
         run: |
           curl -L --silent --show-error --fail https://github.com/Z3Prover/z3/releases/download/z3-${{ env.Z3_VERSION }}/z3-${{ env.Z3_VERSION }}-x64-win.zip --output z3.zip
-          # 7-Zip is used instead of unzip because unzip is no longer available on the Windows runner images
-          # since Git for Windows 2.56.1.windows.2 (see https://github.com/actions/runner-images/issues/15504)
           7z x z3.zip -oz3
           echo "$GITHUB_WORKSPACE/z3/z3-${{ env.Z3_VERSION }}-x64-win/bin" >> $GITHUB_PATH
           echo "Z3_EXE=$GITHUB_WORKSPACE/z3/z3-${{ env.Z3_VERSION }}-x64-win/bin/z3.exe" >> $GITHUB_ENV
@@ -240,7 +238,6 @@ jobs:
         if: startsWith(matrix.os, 'windows')
         run: |
           curl -L --silent --show-error --fail ${{ env.WIN_BOOGIE_URL }} --output boogie-win.zip
-          # 7-Zip is used instead of unzip, see the comment in "Download Z3 (Windows)" above
           7z x boogie-win.zip -oboogie-win
           echo "$GITHUB_WORKSPACE/boogie-win/binaries-win" >> $GITHUB_PATH
           echo "BOOGIE_EXE=$GITHUB_WORKSPACE/boogie-win/binaries-win/Boogie.exe" >> $GITHUB_ENV
