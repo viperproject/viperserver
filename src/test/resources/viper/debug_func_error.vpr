@@ -1,0 +1,5 @@
+function f(x: Int): Int
+  ensures result > x
+{
+  x
+}

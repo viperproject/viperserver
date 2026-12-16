@@ -35,6 +35,7 @@ import scala.language.postfixOps
 class DebugSessionSpec extends AnyWordSpec with Matchers {
 
   private val debug_error_file = "src/test/resources/viper/debug_error.vpr"
+  private val debug_func_error_file = "src/test/resources/viper/debug_func_error.vpr"
   private val execution_context_terminate_timeout_ms = 5000
 
   private def uriOf(file: String): String = Paths.get(file).toAbsolutePath.toUri.toString
@@ -176,6 +177,28 @@ class DebugSessionSpec extends AnyWordSpec with Matchers {
         }
       }
     }
+
+    // Regression test: a counterexample's native model can contain a quantified function interpretation (e.g.
+    // Z3 representing a function's value with a `forall`-bodied entry), which Silver's model parser cannot parse.
+    // Before the fix, that parse failure was an uncaught exception that aborted the whole debug verification
+    // before the debug session was even created, surfacing to the user as "the verification did not run with
+    // debugging enabled" for any program that has a function, regardless of where the actual error is.
+    "still produce a debug session for a program with a function, even if its counterexample model can't be parsed" in
+      withCoordinator { (coordinator, _, context) =>
+        implicit val ctx: VerificationExecutionContext = context
+        val request = DebugLaunchRequest(
+          uri = uriOf(debug_func_error_file),
+          backend = "silicon",
+          customArgs = "",
+          position = Some((0, 10)),
+          message = Some("Postcondition of f might not hold."),
+          restrictToMember = true,
+          withCounterexample = true)
+        coordinator.debug.start(request, _ => ()).map {
+          case Left(err) => fail(s"debug session failed to start: $err")
+          case Right(started) => assert(started.failures.nonEmpty)
+        }
+      }
 
     "refuse to debug a backend other than Silicon" in withCoordinator { (coordinator, _, context) =>
       implicit val ctx: VerificationExecutionContext = context
